@@ -1,0 +1,114 @@
+name: Android Debug Build (arm64-v8a + llama.cpp + Chaquopy)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-debug-apk:
+    name: Build arm64-v8a Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Python 3.11 for Chaquopy
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify Python 3.11 availability
+        run: |
+          which python3
+          python3 --version
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 37.0, Build-Tools, NDK 28.2 & CMake 3.31.6
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.0" \
+            "platforms;android-36" \
+            "build-tools;37.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.31.6"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare debug keystore and gradlew permissions
+        run: |
+          chmod +x gradlew
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
+      - name: Ensure llama.cpp source tree exists
+        run: |
+          if [ ! -f "app/src/main/cpp/llama.cpp/CMakeLists.txt" ]; then
+            echo "::notice::app/src/main/cpp/llama.cpp not found in checkout; cloning upstream llama.cpp..."
+            rm -rf app/src/main/cpp/llama.cpp
+            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+            rm -rf app/src/main/cpp/llama.cpp/.git
+          fi
+          ls -la app/src/main/cpp/CMakeLists.txt app/src/main/cpp/llama_android_jni.cpp app/src/main/cpp/llama.cpp/CMakeLists.txt
+
+      - name: Build Debug APK (Kotlin + CMake NDK arm64-v8a + Chaquopy)
+        run: ./gradlew :app:assembleDebug --stacktrace --console=plain
+
+      - name: Verify required native libraries inside APK
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Expected APK not found at $APK_PATH"
+            exit 1
+          fi
+
+          echo "=== Packaged arm64-v8a native libraries ==="
+          unzip -l "$APK_PATH" | grep "lib/arm64-v8a/" || true
+
+          for lib in \
+            "lib/arm64-v8a/libllama_android.so" \
+            "lib/arm64-v8a/libc++_shared.so" \
+            "lib/arm64-v8a/libpython3.11.so" \
+            "lib/arm64-v8a/libchaquopy_java.so"; do
+            if ! unzip -l "$APK_PATH" | grep -q "$lib"; then
+              echo "::error::Missing required native library in APK: $lib"
+              exit 1
+            fi
+          done
+
+      - name: Run Debug Unit & Robolectric Tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace --console=plain
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Agent-Environment-debug-arm64-v8a
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30

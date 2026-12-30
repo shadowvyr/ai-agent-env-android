@@ -1,0 +1,6 @@
+{
+  "name": "AI Agent Environment",
+  "description": "بيئة ذكاء اصطناعي محلية متكاملة لتشغيل نماذج GGUF محلياً عبر llama.cpp مع وكيل ذكي مستقل وأدوات بايثون والملفات والطرفية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
