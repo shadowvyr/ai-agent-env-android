@@ -409,6 +409,8 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                                 onUpdateThreadCount = viewModel::updateThreadCount,
                                 onUpdateFlashAttention = viewModel::updateFlashAttentionEnabled,
                                 onUpdateKvCacheQ8 = viewModel::updateKvCacheQuantizedQ8,
+                                onUpdateGpuAcceleration = viewModel::updateGpuAccelerationEnabled,
+                                onUpdateGpuOffloadLayers = viewModel::updateGpuOffloadLayers,
                                 onUpdateTemperature = viewModel::updateTemperature,
                                 onUpdateMaxSteps = viewModel::updateMaxAgentSteps,
                                 onUpdateAutoInjectMemory = viewModel::updateAutoInjectMemory,

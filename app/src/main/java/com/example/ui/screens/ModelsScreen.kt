@@ -142,7 +142,11 @@ fun ModelsScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         StatusPill(
-                            text = if (runtimeState.supportsGpuOffload) "Vulkan GPU: متاح" else "Vulkan GPU: غير مدمج (CPU SIMD)",
+                            text = when {
+                                runtimeState.gpuAccelerationActive -> "Vulkan GPU: نشط (${runtimeState.gpuDeviceName}, ${runtimeState.activeGpuLayers} طبقة)"
+                                runtimeState.supportsGpuOffload -> "Vulkan GPU: متاح (فعّله من الإعدادات)"
+                                else -> "Vulkan GPU: غير مدمج (CPU SIMD)"
+                            },
                             containerColor = MaterialTheme.colorScheme.surfaceVariant,
                             contentColor = MaterialTheme.colorScheme.secondary
                         )

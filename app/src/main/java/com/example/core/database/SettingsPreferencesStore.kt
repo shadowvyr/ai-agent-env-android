@@ -33,6 +33,8 @@ data class EngineSettings(
     val threadCount: Int = recommendedCpuThreads(),
     val flashAttentionEnabled: Boolean = true,
     val kvCacheQuantizedQ8: Boolean = true,
+    val gpuAccelerationEnabled: Boolean = true,
+    val gpuOffloadLayers: Int = 99,
     val temperature: Float = 0.4f,
     val maxAgentSteps: Int = 6,
     val autoInjectMemory: Boolean = true,
@@ -46,6 +48,8 @@ class SettingsPreferencesStore(private val context: Context) {
         val THREAD_COUNT = intPreferencesKey("thread_count")
         val FLASH_ATTENTION_ENABLED = booleanPreferencesKey("flash_attention_enabled")
         val KV_CACHE_Q8_ENABLED = booleanPreferencesKey("kv_cache_q8_enabled")
+        val GPU_ACCELERATION_ENABLED = booleanPreferencesKey("gpu_acceleration_enabled")
+        val GPU_OFFLOAD_LAYERS = intPreferencesKey("gpu_offload_layers")
         val TEMPERATURE = floatPreferencesKey("temperature")
         val MAX_AGENT_STEPS = intPreferencesKey("max_agent_steps")
         val AUTO_INJECT_MEMORY = booleanPreferencesKey("auto_inject_memory")
@@ -62,6 +66,8 @@ class SettingsPreferencesStore(private val context: Context) {
             threadCount = (prefs[Keys.THREAD_COUNT] ?: recommendedCpuThreads()).coerceIn(1, maxSupportedCores),
             flashAttentionEnabled = prefs[Keys.FLASH_ATTENTION_ENABLED] ?: true,
             kvCacheQuantizedQ8 = prefs[Keys.KV_CACHE_Q8_ENABLED] ?: true,
+            gpuAccelerationEnabled = prefs[Keys.GPU_ACCELERATION_ENABLED] ?: true,
+            gpuOffloadLayers = (prefs[Keys.GPU_OFFLOAD_LAYERS] ?: 99).coerceIn(0, 999),
             temperature = prefs[Keys.TEMPERATURE] ?: 0.4f,
             maxAgentSteps = prefs[Keys.MAX_AGENT_STEPS] ?: 6,
             autoInjectMemory = prefs[Keys.AUTO_INJECT_MEMORY] ?: true,
@@ -84,6 +90,14 @@ class SettingsPreferencesStore(private val context: Context) {
 
     suspend fun updateKvCacheQuantizedQ8(enabled: Boolean) {
         context.agentSettingsDataStore.edit { it[Keys.KV_CACHE_Q8_ENABLED] = enabled }
+    }
+
+    suspend fun updateGpuAccelerationEnabled(enabled: Boolean) {
+        context.agentSettingsDataStore.edit { it[Keys.GPU_ACCELERATION_ENABLED] = enabled }
+    }
+
+    suspend fun updateGpuOffloadLayers(layers: Int) {
+        context.agentSettingsDataStore.edit { it[Keys.GPU_OFFLOAD_LAYERS] = layers.coerceIn(0, 999) }
     }
 
     suspend fun updateTemperature(value: Float) {

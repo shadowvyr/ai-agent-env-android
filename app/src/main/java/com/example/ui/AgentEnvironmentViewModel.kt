@@ -336,7 +336,8 @@ class AgentEnvironmentViewModel(
                             contextTokens = currentSettings.contextTokens,
                             threadCount = currentSettings.threadCount,
                             flashAttention = currentSettings.flashAttentionEnabled,
-                            kvCacheQ8 = currentSettings.kvCacheQuantizedQ8
+                            kvCacheQ8 = currentSettings.kvCacheQuantizedQ8,
+                            gpuLayers = if (currentSettings.gpuAccelerationEnabled) currentSettings.gpuOffloadLayers else 0
                         )
                         _verifyingModelId.value = null
                         loadRes.onSuccess {
@@ -368,7 +369,8 @@ class AgentEnvironmentViewModel(
                 contextTokens = currentSettings.contextTokens,
                 threadCount = currentSettings.threadCount,
                 flashAttention = currentSettings.flashAttentionEnabled,
-                kvCacheQ8 = currentSettings.kvCacheQuantizedQ8
+                kvCacheQ8 = currentSettings.kvCacheQuantizedQ8,
+                            gpuLayers = if (currentSettings.gpuAccelerationEnabled) currentSettings.gpuOffloadLayers else 0
             )
             _verifyingModelId.value = null
             result.onSuccess { verified ->
@@ -387,7 +389,8 @@ class AgentEnvironmentViewModel(
                 contextTokens = currentSettings.contextTokens,
                 threadCount = currentSettings.threadCount,
                 flashAttention = currentSettings.flashAttentionEnabled,
-                kvCacheQ8 = currentSettings.kvCacheQuantizedQ8
+                kvCacheQ8 = currentSettings.kvCacheQuantizedQ8,
+                            gpuLayers = if (currentSettings.gpuAccelerationEnabled) currentSettings.gpuOffloadLayers else 0
             )
             result.onSuccess {
                 settingsStore.updateLastActiveModelId(model.id)
@@ -960,6 +963,14 @@ class AgentEnvironmentViewModel(
 
     fun updateFlashAttentionEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsStore.updateFlashAttentionEnabled(enabled) }
+    }
+
+    fun updateGpuAccelerationEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.updateGpuAccelerationEnabled(enabled) }
+    }
+
+    fun updateGpuOffloadLayers(layers: Int) {
+        viewModelScope.launch { settingsStore.updateGpuOffloadLayers(layers) }
     }
 
     fun updateKvCacheQuantizedQ8(enabled: Boolean) {

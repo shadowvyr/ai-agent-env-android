@@ -56,6 +56,8 @@ fun SecurityPolicyScreen(
     onUpdateThreadCount: (Int) -> Unit,
     onUpdateFlashAttention: (Boolean) -> Unit,
     onUpdateKvCacheQ8: (Boolean) -> Unit,
+    onUpdateGpuAcceleration: (Boolean) -> Unit,
+    onUpdateGpuOffloadLayers: (Int) -> Unit,
     onUpdateTemperature: (Float) -> Unit,
     onUpdateMaxSteps: (Int) -> Unit,
     onUpdateAutoInjectMemory: (Boolean) -> Unit,
@@ -192,6 +194,58 @@ fun SecurityPolicyScreen(
                         )
                     }
 
+                    // GPU acceleration (Vulkan) — Mali-G720 / Adreno etc.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("تسريع GPU عبر Vulkan", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                if (runtimeState.supportsGpuOffload) {
+                                    "تفريغ طبقات النموذج إلى معالج الرسوميات لتسريع المعالجة والتوليد"
+                                } else {
+                                    "غير مدمج في هذه الحزمة — يعمل المحرك على CPU (SIMD)"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.gpuAccelerationEnabled && runtimeState.supportsGpuOffload,
+                            onCheckedChange = onUpdateGpuAcceleration,
+                            enabled = runtimeState.supportsGpuOffload,
+                            modifier = Modifier.testTag("gpu_accel_switch")
+                        )
+                    }
+
+                    if (settings.gpuAccelerationEnabled && runtimeState.supportsGpuOffload) {
+                        Column {
+                            Text(
+                                text = "طبقات GPU المفروغة: ${if (settings.gpuOffloadLayers >= 999) "الكل" else settings.gpuOffloadLayers}",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Slider(
+                                value = settings.gpuOffloadLayers.toFloat().coerceIn(0f, 999f),
+                                onValueChange = { onUpdateGpuOffloadLayers(it.roundToInt().coerceIn(0, 999)) },
+                                valueRange = 0f..99f,
+                                steps = 98,
+                                modifier = Modifier.testTag("gpu_layers_slider")
+                            )
+                            Text(
+                                text = "أعد تحميل النموذج لتطبيق تغيير الطبقات. النموذج الحالي: " +
+                                    if (runtimeState.gpuAccelerationActive) {
+                                        "GPU نشط (${runtimeState.gpuDeviceName}, ${runtimeState.activeGpuLayers} طبقة)"
+                                    } else {
+                                        "CPU"
+                                    },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
                     // Honest Hardware & Vulkan GPU Status Summary
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
@@ -217,7 +271,7 @@ fun SecurityPolicyScreen(
                                 text = if (runtimeState.supportsGpuOffload) {
                                     runtimeState.nativeStatusMessage
                                 } else {
-                                    "يعتمد المحرك حالياً على حزم ARM64 CPU SIMD الديناميكية (DOTPROD / FP16 / I8MM). تجميع Vulkan GPU للأندرويد يتطلب أداة glslc ومترجم مضيف C++ غير متوفرين في بيئة البناء الحالية."
+                                    "يعتمد المحرك حالياً على حزم ARM64 CPU SIMD الديناميكية (DOTPROD / FP16 / I8MM)."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

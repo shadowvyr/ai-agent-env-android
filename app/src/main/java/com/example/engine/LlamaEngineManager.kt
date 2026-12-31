@@ -93,7 +93,8 @@ class LlamaEngineManager(
         contextTokens: Int,
         threadCount: Int,
         flashAttention: Boolean = true,
-        kvCacheQ8: Boolean = true
+        kvCacheQ8: Boolean = true,
+        gpuLayers: Int = 99
     ): Result<ModelEntity> = withContext(Dispatchers.IO) {
         engineMutex.withLock {
             refreshDeviceMemory()
@@ -153,7 +154,8 @@ class LlamaEngineManager(
                 threadCount = safeThreads,
                 useMmap = true,
                 flashAttention = flashAttention,
-                kvCacheQ8 = kvCacheQ8
+                kvCacheQ8 = kvCacheQ8,
+                gpuLayers = gpuLayers.coerceIn(0, 999)
             )
 
             if (handle == 0L) {
@@ -231,7 +233,8 @@ class LlamaEngineManager(
         contextTokens: Int,
         threadCount: Int,
         flashAttention: Boolean = true,
-        kvCacheQ8: Boolean = true
+        kvCacheQ8: Boolean = true,
+        gpuLayers: Int = 99
     ): Result<Unit> = withContext(Dispatchers.IO) {
         engineMutex.withLock {
             refreshDeviceMemory()
@@ -291,7 +294,8 @@ class LlamaEngineManager(
                 threadCount = safeThreads,
                 useMmap = true,
                 flashAttention = flashAttention,
-                kvCacheQ8 = kvCacheQ8
+                kvCacheQ8 = kvCacheQ8,
+                gpuLayers = gpuLayers.coerceIn(0, 999)
             )
 
             if (handle == 0L) {
@@ -318,6 +322,8 @@ class LlamaEngineManager(
                 .getOrDefault(dynamicEstimatedRam).takeIf { it > 0L } ?: dynamicEstimatedRam
             val faActive = runCatching { LlamaJniBridge.nativeIsFlashAttentionActive(handle) }.getOrDefault(false)
             val kvQ8Active = runCatching { LlamaJniBridge.nativeIsKvCacheQuantized(handle) }.getOrDefault(false)
+            val activeGpuLayers = runCatching { LlamaJniBridge.nativeGetActiveGpuLayers(handle) }.getOrDefault(0)
+            val activeGpuDevice = runCatching { LlamaJniBridge.nativeGetActiveGpuDevice(handle) }.getOrDefault("")
 
             var finalModel = model
             if (model.compatibilityStatus != CompatibilityStatus.COMPATIBLE) {
@@ -361,6 +367,9 @@ class LlamaEngineManager(
                     activeModelName = finalModel.displayName,
                     flashAttentionActive = faActive,
                     kvCacheQ8Active = kvQ8Active,
+                    gpuAccelerationActive = activeGpuLayers > 0,
+                    activeGpuLayers = activeGpuLayers,
+                    gpuDeviceName = activeGpuDevice,
                     activeContextTokens = actualCtx,
                     activeThreads = safeThreads,
                     processRamMb = rssAfter,
@@ -439,6 +448,9 @@ class LlamaEngineManager(
                     activeModelName = null,
                     flashAttentionActive = false,
                     kvCacheQ8Active = false,
+                    gpuAccelerationActive = false,
+                    activeGpuLayers = 0,
+                    gpuDeviceName = "",
                     generatedTokensCount = 0,
                     foregroundServiceActive = false,
                     lastRuntimeNotice = noticeMessage ?: it.lastRuntimeNotice

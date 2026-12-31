@@ -40,6 +40,8 @@ struct LlamaSessionContext {
     int32_t thread_count = 4;
     bool flash_attn_active = false;
     bool kv_q8_active = false;
+    int32_t gpu_layers_active = 0;
+    std::string gpu_device_name;
     std::vector<llama_token> cached_tokens;
     std::atomic<bool> abort_requested{false};
 };
@@ -61,6 +63,22 @@ void llamaAndroidLogCallback(enum ggml_log_level level, const char *text, void *
     } else if (level == GGML_LOG_LEVEL_INFO) {
         LOGI("%s", msg.c_str());
     }
+}
+
+std::string findUsableGpuDeviceName() {
+    const size_t count = ggml_backend_dev_count();
+    for (size_t i = 0; i < count; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const char *name = ggml_backend_dev_name(dev);
+            const char *desc = ggml_backend_dev_description(dev);
+            std::string label(name ? name : "GPU");
+            if (desc && desc[0] != '\0') { label += " ("; label += desc; label += ")"; }
+            return label;
+        }
+    }
+    return "";
 }
 
 void ensureLogRegisteredLocked() {
@@ -227,6 +245,10 @@ Java_com_example_engine_LlamaJniBridge_nativeBackendInfo(JNIEnv *env, jclass) {
         const char *desc = ggml_backend_dev_description(dev);
         if (!devicesSummary.empty()) devicesSummary += ", ";
         devicesSummary += (name ? name : "dev");
+        const auto dtype = ggml_backend_dev_type(dev);
+        devicesSummary += " [";
+        devicesSummary += (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) ? "GPU" : "CPU";
+        devicesSummary += "]";
         if (desc && desc[0] != '\0') {
             devicesSummary += " (";
             devicesSummary += desc;
@@ -297,7 +319,8 @@ Java_com_example_engine_LlamaJniBridge_nativeLoadModel(
     jint threadCount,
     jboolean useMmap,
     jboolean flashAttention,
-    jboolean kvCacheQ8
+    jboolean kvCacheQ8,
+    jint gpuLayers
 ) {
     const char *pathChars = env->GetStringUTFChars(modelPath, nullptr);
     if (!pathChars) {
@@ -316,9 +339,24 @@ Java_com_example_engine_LlamaJniBridge_nativeLoadModel(
 
     auto mparams = llama_model_default_params();
     mparams.load_mode = (useMmap == JNI_TRUE) ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-    mparams.n_gpu_layers = llama_supports_gpu_offload() ? 99 : 0;
+    const int32_t requestedGpuLayers = gpuLayers < 0 ? 0 : (gpuLayers > 999 ? 999 : gpuLayers);
+    const std::string gpuDeviceName = findUsableGpuDeviceName();
+    const bool wantGpu = requestedGpuLayers > 0 && llama_supports_gpu_offload() && !gpuDeviceName.empty();
+    int32_t effectiveGpuLayers = wantGpu ? requestedGpuLayers : 0;
+    mparams.n_gpu_layers = effectiveGpuLayers;
 
     llama_model *model = llama_model_load_from_file(pathStr.c_str(), mparams);
+    if (!model && effectiveGpuLayers > 0) {
+        // Some Mali/Adreno drivers fail during GPU buffer allocation at load
+        // time. Fall back to CPU instead of failing the whole load.
+        LOGW("GPU model load failed (layers=%d, device=%s); retrying on CPU", effectiveGpuLayers, gpuDeviceName.c_str());
+        mparams.n_gpu_layers = 0;
+        model = llama_model_load_from_file(pathStr.c_str(), mparams);
+        if (model) {
+            // Record that we fell back so the UI can show CPU honestly.
+            effectiveGpuLayers = 0;
+        }
+    }
     if (!model) {
         std::string nativeDiag = consumeLastLlamaLog();
         LOGE("Failed to load GGUF model at %s (%s)", pathStr.c_str(), nativeDiag.c_str());
@@ -392,6 +430,8 @@ Java_com_example_engine_LlamaJniBridge_nativeLoadModel(
     session->thread_count = clampedThreads;
     session->flash_attn_active = activeFa;
     session->kv_q8_active = activeKvQ8;
+    session->gpu_layers_active = effectiveGpuLayers;
+    session->gpu_device_name = (effectiveGpuLayers > 0) ? gpuDeviceName : std::string();
 
     {
         std::lock_guard<std::mutex> lock(g_backend_mutex);
@@ -399,12 +439,14 @@ Java_com_example_engine_LlamaJniBridge_nativeLoadModel(
     }
 
     LOGI(
-        "Loaded GGUF (n_ctx=%d, n_batch=%u, threads=%d, fa=%d, kv_q8=%d, model_mb=%llu, state_mb=%llu, rss_mb=%ld)",
+        "Loaded GGUF (n_ctx=%d, n_batch=%u, threads=%d, fa=%d, kv_q8=%d, gpu_layers=%d, gpu_device=%s, model_mb=%llu, state_mb=%llu, rss_mb=%ld)",
         session->context_tokens,
         llama_n_batch(ctx),
         clampedThreads,
         activeFa ? 1 : 0,
         activeKvQ8 ? 1 : 0,
+        session->gpu_layers_active,
+        session->gpu_device_name.empty() ? "-" : session->gpu_device_name.c_str(),
         static_cast<unsigned long long>(llama_model_size(model) / (1024ULL * 1024ULL)),
         static_cast<unsigned long long>(llama_state_get_size(ctx) / (1024ULL * 1024ULL)),
         readProcessRssMbInternal()
@@ -439,6 +481,19 @@ Java_com_example_engine_LlamaJniBridge_nativeGetModelMemoryFootprintMb(JNIEnv *,
     const long rssMb = readProcessRssMbInternal();
     const long modelPlusStateMb = static_cast<long>((totalBytes / (1024ULL * 1024ULL)) + 96ULL);
     return static_cast<jlong>(rssMb > modelPlusStateMb ? rssMb : modelPlusStateMb);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_engine_LlamaJniBridge_nativeGetActiveGpuLayers(JNIEnv *, jclass, jlong handle) {
+    auto *session = reinterpret_cast<LlamaSessionContext *>(handle);
+    return session ? static_cast<jint>(session->gpu_layers_active) : 0;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_engine_LlamaJniBridge_nativeGetActiveGpuDevice(JNIEnv *env, jclass, jlong handle) {
+    auto *session = reinterpret_cast<LlamaSessionContext *>(handle);
+    const char *name = (session && !session->gpu_device_name.empty()) ? session->gpu_device_name.c_str() : "";
+    return env->NewStringUTF(name);
 }
 
 JNIEXPORT void JNICALL

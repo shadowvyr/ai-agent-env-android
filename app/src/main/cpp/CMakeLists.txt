@@ -71,7 +71,13 @@ endif()
 
 # Build shared ggml/llama libraries + all Android ARM64 CPU variants (DOTPROD/FP16/I8MM/SVE2)
 # so ggml_backend_load_all_from_path() selects the fastest SIMD backend for the device at runtime.
-# GGML_VULKAN stays OFF unless compiled in an environment providing glslc + host C++ compiler + Android Vulkan shaders toolchain.
+#
+# Vulkan GPU acceleration (Mali-G720 / Adreno etc.): ggml builds its own shaderc +
+# host shader-generator sub-builds, so a *host* C/C++ compiler must be on PATH
+# (CI installs gcc/g++). We probe for it here and only enable Vulkan when the
+# toolchain can actually compile — otherwise we fall back to CPU-only silently
+# instead of breaking the whole build. Vulkan headers/lib come from the NDK
+# sysroot (libvulkan.so + vulkan headers ship with the NDK).
 set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL ON CACHE BOOL "" FORCE)
 set(GGML_CPU_ALL_VARIANTS ON CACHE BOOL "" FORCE)
@@ -79,7 +85,16 @@ set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
-set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+
+find_program(AIAGENT_HOST_C_COMPILER NAMES gcc clang cc)
+find_program(AIAGENT_HOST_CXX_COMPILER NAMES g++ clang++ c++)
+if(CMAKE_ANDROID AND AIAGENT_HOST_C_COMPILER AND AIAGENT_HOST_CXX_COMPILER)
+    message(STATUS "Enabling GGML_VULKAN (host compilers: ${AIAGENT_HOST_C_COMPILER}, ${AIAGENT_HOST_CXX_COMPILER})")
+    set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+else()
+    message(WARNING "Vulkan disabled: Android=${CMAKE_ANDROID} hostC=${AIAGENT_HOST_C_COMPILER} hostCXX=${AIAGENT_HOST_CXX_COMPILER} — falling back to CPU SIMD only")
+    set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+endif()
 
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)

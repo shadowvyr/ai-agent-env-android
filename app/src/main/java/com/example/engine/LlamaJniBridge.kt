@@ -89,8 +89,15 @@ object LlamaJniBridge {
         threadCount: Int,
         useMmap: Boolean,
         flashAttention: Boolean,
-        kvCacheQ8: Boolean
+        kvCacheQ8: Boolean,
+        gpuLayers: Int
     ): Long
+
+    @JvmStatic
+    external fun nativeGetActiveGpuLayers(handle: Long): Int
+
+    @JvmStatic
+    external fun nativeGetActiveGpuDevice(handle: Long): String
 
     @JvmStatic
     external fun nativeGetContextLength(handle: Long): Int
