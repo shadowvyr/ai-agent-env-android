@@ -88,11 +88,15 @@ set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
 
 find_program(AIAGENT_HOST_C_COMPILER NAMES gcc clang cc)
 find_program(AIAGENT_HOST_CXX_COMPILER NAMES g++ clang++ c++)
-if(CMAKE_ANDROID AND AIAGENT_HOST_C_COMPILER AND AIAGENT_HOST_CXX_COMPILER)
+# NOTE: AGP passes the NDK toolchain file but does NOT set CMAKE_ANDROID,
+# so gating on it silently disables Vulkan. CMAKE_CROSSCOMPILING is the
+# reliable signal here (ggml's own vulkan-shaders-gen host sub-build keys
+# off it too). The Vulkan headers/lib come from the NDK sysroot.
+if(CMAKE_CROSSCOMPILING AND AIAGENT_HOST_C_COMPILER AND AIAGENT_HOST_CXX_COMPILER)
     message(STATUS "Enabling GGML_VULKAN (host compilers: ${AIAGENT_HOST_C_COMPILER}, ${AIAGENT_HOST_CXX_COMPILER})")
     set(GGML_VULKAN ON CACHE BOOL "" FORCE)
 else()
-    message(WARNING "Vulkan disabled: Android=${CMAKE_ANDROID} hostC=${AIAGENT_HOST_C_COMPILER} hostCXX=${AIAGENT_HOST_CXX_COMPILER} — falling back to CPU SIMD only")
+    message(WARNING "Vulkan disabled: crosscompiling=${CMAKE_CROSSCOMPILING} hostC=${AIAGENT_HOST_C_COMPILER} hostCXX=${AIAGENT_HOST_CXX_COMPILER} — falling back to CPU SIMD only")
     set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 endif()
 
