@@ -330,3 +330,76 @@ fun PermissionApprovalDialog(
         }
     )
 }
+
+@Composable
+fun ActiveModelStatusDialog(
+    runtimeState: com.example.core.model.EngineRuntimeState,
+    onUnloadModel: () -> Unit,
+    onOpenModelsLibrary: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = runtimeState.activeModelName ?: "لا يوجد نموذج محمّل حالياً",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "الحالة: ${runtimeState.phase.name} • الخدمة الأمامية: ${if (runtimeState.foregroundServiceActive) "نشطة" else "متوقفة"}",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    text = "السياق: ${runtimeState.activeContextTokens} • الخيوط: ${runtimeState.activeThreads} • FA: ${if (runtimeState.flashAttentionActive) "نعم" else "لا"} • KV-Q8: ${if (runtimeState.kvCacheQ8Active) "نعم" else "لا"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "RAM التطبيق: ${runtimeState.processRamMb} MB • المتاح: ${runtimeState.availableRamMb} / ${runtimeState.totalRamMb} MB",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                if (runtimeState.lastTokensPerSecond > 0f) {
+                    Text(
+                        text = "آخر سرعة توليد: ${"%.1f".format(runtimeState.lastTokensPerSecond)} tok/s",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onDismiss()
+                    onOpenModelsLibrary()
+                }
+            ) {
+                Text("مكتبة النماذج")
+            }
+        },
+        dismissButton = {
+            if (runtimeState.activeModelId != null) {
+                OutlinedButton(
+                    onClick = {
+                        onUnloadModel()
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
+                ) {
+                    Text("إيقاف وتحرير الذاكرة")
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("إغلاق")
+                }
+            }
+        }
+    )
+}

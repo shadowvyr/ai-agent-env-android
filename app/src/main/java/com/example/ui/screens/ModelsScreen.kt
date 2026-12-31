@@ -59,6 +59,7 @@ fun ModelsScreen(
     models: List<ModelEntity>,
     runtimeState: EngineRuntimeState,
     configuredContextTokens: Int,
+    kvCacheQuantizedQ8: Boolean,
     verifyingModelId: String?,
     importState: ImportProgressUi,
     onImportModelUri: (Uri) -> Unit,
@@ -133,6 +134,31 @@ fun ModelsScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StatusPill(
+                            text = if (runtimeState.supportsGpuOffload) "Vulkan GPU: متاح" else "Vulkan GPU: غير مدمج (CPU SIMD)",
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = MaterialTheme.colorScheme.secondary
+                        )
+                        if (runtimeState.processRamMb > 0L) {
+                            StatusPill(
+                                text = "استهلاك التطبيق: ${runtimeState.processRamMb} MB",
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                        if (runtimeState.lastTokensPerSecond > 0f) {
+                            StatusPill(
+                                text = "${"%.1f".format(runtimeState.lastTokensPerSecond)} tok/s",
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -254,7 +280,7 @@ fun ModelsScreen(
                 val isLoading = runtimeState.activeModelId == model.id && runtimeState.phase == EnginePhase.LOADING
                 val isVerifying = verifyingModelId == model.id
                 val effectiveCtx = configuredContextTokens.coerceIn(512, GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
-                val liveEstimatedRamMb = GgufInspector.estimateMemoryForModel(model, effectiveCtx)
+                val liveEstimatedRamMb = GgufInspector.estimateMemoryForModel(model, effectiveCtx, kvCacheQuantizedQ8)
 
                 val (badgeBg, badgeFg, badgeLabel) = when (model.compatibilityStatus) {
                     CompatibilityStatus.COMPATIBLE -> Triple(

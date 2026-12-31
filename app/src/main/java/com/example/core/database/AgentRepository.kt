@@ -24,12 +24,15 @@ class AgentRepository(
         val defaults = mapOf(
             ToolKind.FILE_LIST to ToolPermissionMode.ALLOW_ALWAYS,
             ToolKind.FILE_READ to ToolPermissionMode.ALLOW_ALWAYS,
+            ToolKind.PROJECT_SEARCH to ToolPermissionMode.ALLOW_ALWAYS,
             ToolKind.MEMORY_SEARCH to ToolPermissionMode.ALLOW_ALWAYS,
             ToolKind.MEMORY_SAVE to ToolPermissionMode.ALLOW_ALWAYS,
             ToolKind.FILE_WRITE to ToolPermissionMode.ASK_EVERY_TIME,
             ToolKind.FILE_DELETE to ToolPermissionMode.ASK_EVERY_TIME,
             ToolKind.SHELL_EXEC to ToolPermissionMode.ASK_EVERY_TIME,
-            ToolKind.PYTHON_EXEC to ToolPermissionMode.ASK_EVERY_TIME
+            ToolKind.PYTHON_EXEC to ToolPermissionMode.ASK_EVERY_TIME,
+            ToolKind.TEST_RUN to ToolPermissionMode.ASK_EVERY_TIME,
+            ToolKind.PROJECT_MANAGE to ToolPermissionMode.ASK_EVERY_TIME
         )
         defaults.forEach { (kind, defaultMode) ->
             if (db.policyDao().getPolicy(kind) == null) {
@@ -43,7 +46,7 @@ class AgentRepository(
         if (existing != null) return existing.id
         val session = ConversationSessionEntity(
             id = DEFAULT_SESSION_ID,
-            title = "جلسة العمل الرئيسية",
+            title = "المحادثة الرئيسية",
             modelId = activeModelId,
             isAgentMode = true
         )
@@ -51,23 +54,59 @@ class AgentRepository(
         return session.id
     }
 
-    suspend fun createNewSession(title: String, modelId: String?, isAgentMode: Boolean): String {
+    suspend fun getSession(sessionId: String): ConversationSessionEntity? =
+        db.chatDao().getSession(sessionId)
+
+    suspend fun createNewSession(
+        title: String,
+        modelId: String?,
+        isAgentMode: Boolean = true,
+        activeProject: String = ""
+    ): String {
         val id = UUID.randomUUID().toString()
         db.chatDao().upsertSession(
             ConversationSessionEntity(
                 id = id,
                 title = title,
                 modelId = modelId,
-                isAgentMode = isAgentMode
+                isAgentMode = isAgentMode,
+                activeProject = activeProject
             )
         )
         return id
     }
 
+    suspend fun renameSession(sessionId: String, newTitle: String) {
+        val cleaned = newTitle.trim().take(60)
+        if (cleaned.isNotEmpty()) {
+            db.chatDao().renameSession(sessionId, cleaned)
+        }
+    }
+
+    suspend fun deleteSession(sessionId: String) {
+        db.chatDao().deleteSession(sessionId)
+    }
+
+    suspend fun updateSessionMode(sessionId: String, isAgentMode: Boolean) {
+        db.chatDao().updateSessionMode(sessionId, isAgentMode)
+    }
+
+    suspend fun updateSessionModel(sessionId: String, modelId: String?) {
+        db.chatDao().updateSessionModel(sessionId, modelId)
+    }
+
+    suspend fun updateSessionContext(sessionId: String, contextSummary: String) {
+        db.chatDao().updateSessionContext(sessionId, contextSummary.take(2400))
+    }
+
+    suspend fun updateSessionProject(sessionId: String, activeProject: String) {
+        db.chatDao().updateSessionProject(sessionId, activeProject.trim())
+    }
+
     fun observeMessages(sessionId: String): Flow<List<ChatMessageEntity>> =
         db.chatDao().observeMessages(sessionId)
 
-    suspend fun getRecentMessages(sessionId: String, limit: Int = 12): List<ChatMessageEntity> =
+    suspend fun getRecentMessages(sessionId: String, limit: Int = 14): List<ChatMessageEntity> =
         db.chatDao().getRecentMessages(sessionId, limit).reversed()
 
     suspend fun appendMessage(
@@ -76,9 +115,27 @@ class AgentRepository(
         content: String,
         thoughtTrace: String? = null,
         toolName: String? = null,
-        tokensPerSecond: Float = 0f
+        tokensPerSecond: Float = 0f,
+        attachmentsJson: String = "[]",
+        producedFilesJson: String = "[]"
     ): Long {
-        db.chatDao().updateSessionMeta(sessionId, null, true)
+        val session = db.chatDao().getSession(sessionId)
+        if (session != null) {
+            val isGenericTitle = session.title == "المحادثة الرئيسية" ||
+                session.title == "جلسة العمل الرئيسية" ||
+                session.title.startsWith("جلسة #") ||
+                session.title.startsWith("محادثة جديدة")
+            if (role == MessageRole.USER && isGenericTitle) {
+                val derived = content.trim().lineSequence().firstOrNull().orEmpty().take(38).trim()
+                if (derived.isNotEmpty()) {
+                    db.chatDao().renameSession(sessionId, derived)
+                } else {
+                    db.chatDao().touchSessionTimestamp(sessionId)
+                }
+            } else {
+                db.chatDao().touchSessionTimestamp(sessionId)
+            }
+        }
         return db.chatDao().insertMessage(
             ChatMessageEntity(
                 sessionId = sessionId,
@@ -86,12 +143,17 @@ class AgentRepository(
                 content = content,
                 thoughtTrace = thoughtTrace,
                 toolName = toolName,
-                tokensPerSecond = tokensPerSecond
+                tokensPerSecond = tokensPerSecond,
+                attachmentsJson = attachmentsJson,
+                producedFilesJson = producedFilesJson
             )
         )
     }
 
-    suspend fun clearSessionMessages(sessionId: String) = db.chatDao().clearMessages(sessionId)
+    suspend fun clearSessionMessages(sessionId: String) {
+        db.chatDao().clearMessages(sessionId)
+        db.chatDao().updateSessionContext(sessionId, "")
+    }
 
     suspend fun upsertModel(model: ModelEntity) = db.modelDao().upsert(model)
 
@@ -127,8 +189,26 @@ class AgentRepository(
     suspend fun searchRelevantMemories(query: String, limit: Int = 6): List<AgentMemoryEntity> {
         val cleaned = query.trim()
         if (cleaned.isEmpty()) return db.memoryDao().getLatestMemories(limit)
-        val hits = db.memoryDao().searchMemories(cleaned, limit)
-        return hits.ifEmpty { db.memoryDao().getLatestMemories(limit) }
+        val directHits = db.memoryDao().searchMemories(cleaned, limit)
+        if (directHits.isNotEmpty()) return directHits
+        val keywords = cleaned
+            .split(Regex("[\\s،,.;:!?/\\\\()\\[\\]{}\"']+"))
+            .map { it.trim() }
+            .filter { it.length >= 3 }
+            .distinct()
+            .take(5)
+        val aggregated = LinkedHashMap<Long, AgentMemoryEntity>()
+        for (kw in keywords) {
+            db.memoryDao().searchMemories(kw, limit).forEach { entry ->
+                aggregated[entry.id] = entry
+            }
+            if (aggregated.size >= limit) break
+        }
+        return if (aggregated.isNotEmpty()) {
+            aggregated.values.take(limit)
+        } else {
+            db.memoryDao().getLatestMemories(limit)
+        }
     }
 
     suspend fun startTaskRun(sessionId: String, goal: String, modelName: String): String {
@@ -140,7 +220,7 @@ class AgentRepository(
                 goal = goal,
                 modelName = modelName,
                 status = AgentRunStatus.PLANNING,
-                stepsSummary = "بدء التخطيط للمهمة"
+                stepsSummary = "تحليل الطلب وإعداد خطة العمل"
             )
         )
         return id
@@ -151,6 +231,10 @@ class AgentRepository(
         status: AgentRunStatus,
         stepsSummary: String,
         finalOutput: String = "",
+        planStepsJson: String = "[]",
+        progressPercent: Int = 0,
+        retryCount: Int = 0,
+        lastError: String = "",
         completed: Boolean = false
     ) {
         db.auditDao().updateTaskRun(
@@ -158,6 +242,10 @@ class AgentRepository(
             status = status,
             stepsSummary = stepsSummary,
             finalOutput = finalOutput,
+            planStepsJson = planStepsJson,
+            progressPercent = progressPercent.coerceIn(0, 100),
+            retryCount = retryCount.coerceAtLeast(0),
+            lastError = lastError.take(1000),
             completedAt = if (completed) System.currentTimeMillis() else null
         )
     }

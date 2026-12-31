@@ -26,7 +26,10 @@ class ToolManager(
         val startMs = System.currentTimeMillis()
         val (summary, payload) = describeAction(toolKind, args)
 
-        val decision = if (bypassGatekeeperForDirectUserAction) {
+        val isReadOnlyProjectOp = toolKind == ToolKind.PROJECT_MANAGE &&
+            (args.str("action")?.lowercase() in setOf("list", "status", "current", null))
+
+        val decision = if (bypassGatekeeperForDirectUserAction || isReadOnlyProjectOp) {
             PermissionDecision.ALLOW_ONCE
         } else {
             gatekeeper.requestApprovalIfNeeded(
@@ -69,8 +72,10 @@ class ToolManager(
                 ToolKind.FILE_LIST -> {
                     val dir = args.str("path").orEmpty()
                     val items = fileTool.listFiles(dir)
-                    output = if (items.isEmpty()) "(مساحة العمل فارغة)"
-                    else items.joinToString("\n") {
+                    val projectPrefix = if (fileTool.activeProjectName.isBlank()) "/agent_workspace"
+                    else "/agent_workspace/${fileTool.activeProjectName}"
+                    output = if (items.isEmpty()) "($projectPrefix فارغ)"
+                    else "المسار النشط: $projectPrefix\n" + items.joinToString("\n") {
                         if (it.isDirectory) "[DIR] ${it.relativePath}/"
                         else "[FILE] ${it.relativePath} (${it.sizeBytes} B)"
                     }
@@ -81,9 +86,14 @@ class ToolManager(
                 }
                 ToolKind.FILE_WRITE -> {
                     val path = args.str("path") ?: throw IllegalArgumentException("المعامل 'path' مطلوب.")
-                    val content = args.str("content") ?: throw IllegalArgumentException("المعامل 'content' مطلوب.")
-                    val append = args["append"]?.jsonPrimitive?.booleanOrNull ?: false
-                    output = fileTool.writeFile(path, content, append)
+                    val isDir = args["is_dir"]?.jsonPrimitive?.booleanOrNull ?: false
+                    if (isDir) {
+                        output = fileTool.createDirectory(path)
+                    } else {
+                        val content = args.str("content") ?: throw IllegalArgumentException("المعامل 'content' مطلوب.")
+                        val append = args["append"]?.jsonPrimitive?.booleanOrNull ?: false
+                        output = fileTool.writeFile(path, content, append)
+                    }
                 }
                 ToolKind.FILE_DELETE -> {
                     val path = args.str("path") ?: throw IllegalArgumentException("المعامل 'path' مطلوب.")
@@ -101,6 +111,9 @@ class ToolManager(
                     success = pyRes.success
                     val combined = buildString {
                         if (pyRes.stdout.isNotBlank()) append(pyRes.stdout.trimEnd())
+                        if (pyRes.result.isNotBlank() && pyRes.stdout.isBlank()) {
+                            append(pyRes.result)
+                        }
                         if (pyRes.stderr.isNotBlank()) {
                             if (isNotEmpty()) append("\n")
                             append("[stderr]\n").append(pyRes.stderr.trimEnd())
@@ -123,6 +136,59 @@ class ToolManager(
                     val hits = repository.searchRelevantMemories(query)
                     output = if (hits.isEmpty()) "لا توجد ذكريات مطابقة."
                     else hits.joinToString("\n") { "- [${it.category.arabicLabel}] ${it.title}: ${it.content}" }
+                }
+                ToolKind.PROJECT_SEARCH -> {
+                    val query = args.str("query") ?: throw IllegalArgumentException("المعامل 'query' مطلوب.")
+                    val dir = args.str("path").orEmpty()
+                    val hits = fileTool.searchInFiles(query, dir)
+                    output = if (hits.isEmpty()) {
+                        "لا توجد نتائج مطابقة للبحث عن '$query' في المشروع النشط."
+                    } else {
+                        hits.joinToString("\n") { "${it.relativePath}:${it.lineNumber}: ${it.lineText}" }
+                    }
+                }
+                ToolKind.TEST_RUN -> {
+                    val pattern = args.str("pattern").orEmpty().ifBlank { "test*.py" }
+                    val targetPath = args.str("path").orEmpty()
+                    val testRes = pythonTool.runTests(pattern = pattern, targetPath = targetPath)
+                    if (testRes.testsRun == 0) {
+                        success = false
+                        errorMsg = buildString {
+                            append("لم يتم العثور على اختبارات مطابقة ($pattern).")
+                            if (testRes.output.isNotBlank()) {
+                                append("\n").append(testRes.output)
+                            }
+                        }
+                    } else {
+                        success = testRes.success
+                        val summaryLine = "نتائج الاختبارات (Python ${testRes.pythonVersion}): " +
+                            "الإجمالي=${testRes.testsRun} | فشل=${testRes.failures} | أخطاء=${testRes.errors} | متخطّى=${testRes.skipped}"
+                        val body = if (testRes.output.isNotBlank()) "$summaryLine\n\n${testRes.output}" else summaryLine
+                        if (success) output = body else errorMsg = body
+                    }
+                }
+                ToolKind.PROJECT_MANAGE -> {
+                    val action = args.str("action")?.lowercase()?.ifBlank { "list" } ?: "list"
+                    val name = args.str("name").orEmpty()
+                    output = when (action) {
+                        "list", "status", "current" -> {
+                            val projects = fileTool.listProjects()
+                            val active = fileTool.activeProjectName.ifBlank { "(الجذر العام)" }
+                            if (projects.isEmpty()) "المشروع النشط: $active\nلا توجد مشاريع فرعية منشأة بعد."
+                            else "المشروع النشط: $active\nالمشاريع المتاحة:\n" +
+                                projects.joinToString("\n") { "- ${it.name} (${it.fileCount} ملفات)" }
+                        }
+                        "create" -> {
+                            if (name.isBlank()) throw IllegalArgumentException("المعامل 'name' مطلوب لإنشاء مشروع.")
+                            fileTool.createProject(name)
+                        }
+                        "switch", "select" -> fileTool.selectProject(name)
+                        "delete" -> {
+                            if (name.isBlank()) throw IllegalArgumentException("المعامل 'name' مطلوب لحذف المشروع.")
+                            fileTool.deleteProject(name)
+                        }
+                        else -> throw IllegalArgumentException("الإجراء '$action' غير مدعوم. المتاح: list, create, switch, delete.")
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -157,13 +223,43 @@ class ToolManager(
         return when (kind) {
             ToolKind.FILE_LIST -> "استعراض ملفات (${args.str("path").orEmpty().ifEmpty { "/" }})" to args.toString()
             ToolKind.FILE_READ -> "قراءة الملف: ${args.str("path").orEmpty()}" to args.toString()
-            ToolKind.FILE_WRITE -> "كتابة/تعديل الملف: ${args.str("path").orEmpty()}" to (args.str("content")?.take(500) ?: args.toString())
+            ToolKind.FILE_WRITE -> "كتابة/تعديل المسار: ${args.str("path").orEmpty()}" to (args.str("content")?.take(500) ?: args.toString())
             ToolKind.FILE_DELETE -> "حذف نهائي للمسار: ${args.str("path").orEmpty()}" to args.toString()
             ToolKind.SHELL_EXEC -> "تنفيذ أمر طرفية: ${args.str("command").orEmpty()}" to (args.str("command").orEmpty())
             ToolKind.PYTHON_EXEC -> "تشغيل سكربت Python محلياً" to (args.str("code").orEmpty())
             ToolKind.MEMORY_SAVE -> "حفظ في الذاكرة الدائمة: ${args.str("title").orEmpty()}" to args.toString()
             ToolKind.MEMORY_SEARCH -> "بحث في الذاكرة: ${args.str("query").orEmpty()}" to args.toString()
+            ToolKind.PROJECT_SEARCH -> "بحث داخل ملفات المشروع عن: ${args.str("query").orEmpty()}" to args.toString()
+            ToolKind.TEST_RUN -> "تشغيل اختبارات Python (unittest): ${args.str("path").orEmpty().ifBlank { args.str("pattern").orEmpty().ifBlank { "test*.py" } }}" to args.toString()
+            ToolKind.PROJECT_MANAGE -> "إدارة المشاريع (${args.str("action").orEmpty()}): ${args.str("name").orEmpty()}" to args.toString()
         }
+    }
+
+    suspend fun requestPythonDeleteApproval(
+        summary: String,
+        code: String,
+        taskRunId: String?
+    ): PermissionDecision {
+        val decision = gatekeeper.requestApprovalIfNeeded(
+            toolKind = ToolKind.FILE_DELETE,
+            actionTitle = "حذف ملف داخل Python",
+            actionSummary = summary,
+            rawPayload = code.take(1200)
+        )
+        if (decision == PermissionDecision.DENY) {
+            repository.recordToolAudit(
+                taskRunId = taskRunId,
+                toolKind = ToolKind.FILE_DELETE,
+                riskLevel = gatekeeper.classifyRisk(ToolKind.FILE_DELETE),
+                actionSummary = summary,
+                inputPayload = code.take(1200),
+                outputSummary = "تم رفض تنفيذ كود Python يتضمن حذف ملفات.",
+                success = false,
+                permissionDecision = decision.arabicLabel,
+                durationMs = 0L
+            )
+        }
+        return decision
     }
 
     private fun JsonObject.str(key: String): String? = this[key]?.jsonPrimitive?.content

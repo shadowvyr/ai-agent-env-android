@@ -69,13 +69,17 @@ if(NOT EXISTS "${LLAMA_CPP_DIR}/src/models/qwen35.cpp" OR NOT EXISTS "${LLAMA_CP
     message(FATAL_ERROR "llama.cpp at ${LLAMA_CPP_DIR} does not contain Qwen3.5 (qwen35 / qwen35moe) model implementations. Please update llama.cpp to ${LLAMA_CPP_COMMIT} or later.")
 endif()
 
-# Build static ggml/llama libraries into a single self-contained libllama_android.so
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+# Build shared ggml/llama libraries + all Android ARM64 CPU variants (DOTPROD/FP16/I8MM/SVE2)
+# so ggml_backend_load_all_from_path() selects the fastest SIMD backend for the device at runtime.
+# GGML_VULKAN stays OFF unless compiled in an environment providing glslc + host C++ compiler + Android Vulkan shaders toolchain.
+set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL ON CACHE BOOL "" FORCE)
+set(GGML_CPU_ALL_VARIANTS ON CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
+set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)

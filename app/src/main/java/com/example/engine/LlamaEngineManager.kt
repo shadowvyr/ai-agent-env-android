@@ -1,8 +1,11 @@
 package com.example.engine
 
 import android.content.Context
+import android.content.Intent
+import androidx.core.content.ContextCompat
 import com.example.core.database.AgentRepository
 import com.example.core.database.ModelEntity
+import com.example.service.ModelRuntimeService
 import com.example.core.model.CompatibilityStatus
 import com.example.core.model.EnginePhase
 import com.example.core.model.EngineRuntimeState
@@ -39,11 +42,15 @@ class LlamaEngineManager(
     val runtimeState: StateFlow<EngineRuntimeState> = _runtimeState.asStateFlow()
 
     private fun refreshInitialState(): EngineRuntimeState {
+        LlamaJniBridge.initializeForApp(context)
         val (availRam, totalRam) = GgufInspector.queryDeviceMemoryMb(context)
+        val rssMb = LlamaJniBridge.queryProcessRssMb()
         return EngineRuntimeState(
             phase = EnginePhase.IDLE,
             nativeAvailability = LlamaJniBridge.availability,
             nativeStatusMessage = LlamaJniBridge.statusDescription,
+            supportsGpuOffload = LlamaJniBridge.supportsGpuOffload,
+            processRamMb = rssMb,
             availableRamMb = availRam,
             totalRamMb = totalRam
         )
@@ -51,15 +58,42 @@ class LlamaEngineManager(
 
     fun refreshDeviceMemory() {
         val (availRam, totalRam) = GgufInspector.queryDeviceMemoryMb(context)
+        val rssMb = LlamaJniBridge.queryProcessRssMb()
         _runtimeState.update {
-            it.copy(availableRamMb = availRam, totalRamMb = totalRam)
+            it.copy(
+                processRamMb = rssMb,
+                availableRamMb = availRam,
+                totalRamMb = totalRam
+            )
+        }
+    }
+
+    fun setForegroundServiceActive(active: Boolean) {
+        _runtimeState.update { it.copy(foregroundServiceActive = active) }
+    }
+
+    fun clearRuntimeNotice() {
+        _runtimeState.update { it.copy(lastRuntimeNotice = null) }
+    }
+
+    suspend fun handleSystemMemoryPressure(level: Int, isLowMemory: Boolean) {
+        val critical = isLowMemory || level >= 80 || level == 15
+        refreshDeviceMemory()
+        if (!critical) return
+        if (nativeHandle != 0L || loadedModel != null) {
+            abortActiveGeneration()
+            unloadCurrentModel(
+                noticeMessage = "تم إيقاف النموذج وتحرير الذاكرة تلقائياً استجابةً لنفاد ذاكرة النظام (OOM)."
+            )
         }
     }
 
     suspend fun verifyModelCompatibility(
         model: ModelEntity,
         contextTokens: Int,
-        threadCount: Int
+        threadCount: Int,
+        flashAttention: Boolean = true,
+        kvCacheQ8: Boolean = true
     ): Result<ModelEntity> = withContext(Dispatchers.IO) {
         engineMutex.withLock {
             refreshDeviceMemory()
@@ -81,7 +115,7 @@ class LlamaEngineManager(
 
             val safeCtx = contextTokens.coerceIn(512, GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
             val safeThreads = threadCount.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
-            val estimatedRamMb = GgufInspector.estimateMemoryForModel(model, safeCtx)
+            val estimatedRamMb = GgufInspector.estimateMemoryForModel(model, safeCtx, kvCacheQ8)
             val (availRamMb, _) = GgufInspector.queryDeviceMemoryMb(context)
             if (availRamMb > 0L && estimatedRamMb > (availRamMb * 1.15).toLong()) {
                 val msg = "الذاكرة المتاحة (${availRamMb}MB) أقل من المطلوب للاختبار على سياق $safeCtx (~${estimatedRamMb}MB)."
@@ -117,7 +151,9 @@ class LlamaEngineManager(
                 modelPath = model.localPath,
                 contextTokens = safeCtx,
                 threadCount = safeThreads,
-                useMmap = true
+                useMmap = true,
+                flashAttention = flashAttention,
+                kvCacheQ8 = kvCacheQ8
             )
 
             if (handle == 0L) {
@@ -141,6 +177,8 @@ class LlamaEngineManager(
                 .getOrDefault(safeCtx).takeIf { it > 0 } ?: safeCtx
             val actualFootprintMb = runCatching { LlamaJniBridge.nativeGetModelMemoryFootprintMb(handle) }
                 .getOrDefault(estimatedRamMb).takeIf { it > 0L } ?: estimatedRamMb
+            val faActive = runCatching { LlamaJniBridge.nativeIsFlashAttentionActive(handle) }.getOrDefault(false)
+            val kvQ8Active = runCatching { LlamaJniBridge.nativeIsKvCacheQuantized(handle) }.getOrDefault(false)
 
             val smokeResult = runGenerationSmokeTest(handle, model)
             LlamaJniBridge.nativeUnloadModel(handle)
@@ -162,11 +200,15 @@ class LlamaEngineManager(
             }
 
             val tps = smokeResult.getOrDefault(0f)
+            val accelNotes = buildList {
+                if (faActive) add("FA")
+                if (kvQ8Active) add("KV-Q8")
+            }.joinToString("+").ifBlank { "F16" }
             val verifiedModel = model.copy(
                 contextLength = actualCtx,
                 estimatedRamMb = actualFootprintMb,
                 compatibilityStatus = CompatibilityStatus.COMPATIBLE,
-                compatibilityMessage = "تم التحقق عملياً بنجاح (${model.architecture} • ${model.quantizationLabel} • سياق $actualCtx • RAM ~${actualFootprintMb}MB • ${"%.1f".format(tps)} tok/s): نجح تحميل التنسورات وتوليد النص."
+                compatibilityMessage = "تم التحقق عملياً بنجاح (${model.architecture} • ${model.quantizationLabel} • $accelNotes • سياق $actualCtx • RAM ~${actualFootprintMb}MB • ${"%.1f".format(tps)} tok/s): نجح تحميل التنسورات وتوليد النص."
             )
             repository.upsertModel(verifiedModel)
             _runtimeState.update {
@@ -175,6 +217,8 @@ class LlamaEngineManager(
                     activeModelId = null,
                     activeModelName = null,
                     activeContextTokens = actualCtx,
+                    flashAttentionActive = faActive,
+                    kvCacheQ8Active = kvQ8Active,
                     lastTokensPerSecond = tps
                 )
             }
@@ -185,7 +229,9 @@ class LlamaEngineManager(
     suspend fun loadOrSwitchModel(
         model: ModelEntity,
         contextTokens: Int,
-        threadCount: Int
+        threadCount: Int,
+        flashAttention: Boolean = true,
+        kvCacheQ8: Boolean = true
     ): Result<Unit> = withContext(Dispatchers.IO) {
         engineMutex.withLock {
             refreshDeviceMemory()
@@ -210,7 +256,7 @@ class LlamaEngineManager(
 
             val safeCtx = contextTokens.coerceIn(512, GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
             val safeThreads = threadCount.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
-            val dynamicEstimatedRam = GgufInspector.estimateMemoryForModel(model, safeCtx)
+            val dynamicEstimatedRam = GgufInspector.estimateMemoryForModel(model, safeCtx, kvCacheQ8)
 
             val (availRamMb, _) = GgufInspector.queryDeviceMemoryMb(context)
             if (availRamMb > 0L && dynamicEstimatedRam > (availRamMb * 1.15).toLong()) {
@@ -243,7 +289,9 @@ class LlamaEngineManager(
                 modelPath = model.localPath,
                 contextTokens = safeCtx,
                 threadCount = safeThreads,
-                useMmap = true
+                useMmap = true,
+                flashAttention = flashAttention,
+                kvCacheQ8 = kvCacheQ8
             )
 
             if (handle == 0L) {
@@ -268,6 +316,8 @@ class LlamaEngineManager(
                 .getOrDefault(safeCtx).takeIf { it > 0 } ?: safeCtx
             val actualFootprintMb = runCatching { LlamaJniBridge.nativeGetModelMemoryFootprintMb(handle) }
                 .getOrDefault(dynamicEstimatedRam).takeIf { it > 0L } ?: dynamicEstimatedRam
+            val faActive = runCatching { LlamaJniBridge.nativeIsFlashAttentionActive(handle) }.getOrDefault(false)
+            val kvQ8Active = runCatching { LlamaJniBridge.nativeIsKvCacheQuantized(handle) }.getOrDefault(false)
 
             var finalModel = model
             if (model.compatibilityStatus != CompatibilityStatus.COMPATIBLE) {
@@ -302,15 +352,26 @@ class LlamaEngineManager(
             nativeHandle = handle
             loadedModel = finalModel
             repository.touchModelUsed(finalModel.id)
-            refreshDeviceMemory()
+            val (availAfter, totalAfter) = GgufInspector.queryDeviceMemoryMb(context)
+            val rssAfter = LlamaJniBridge.queryProcessRssMb().takeIf { it > 0L } ?: actualFootprintMb
             _runtimeState.update {
                 it.copy(
                     phase = EnginePhase.READY,
                     activeModelId = finalModel.id,
                     activeModelName = finalModel.displayName,
+                    flashAttentionActive = faActive,
+                    kvCacheQ8Active = kvQ8Active,
                     activeContextTokens = actualCtx,
-                    activeThreads = safeThreads
+                    activeThreads = safeThreads,
+                    processRamMb = rssAfter,
+                    availableRamMb = availAfter,
+                    totalRamMb = totalAfter,
+                    lastRuntimeNotice = null
                 )
+            }
+            runCatching {
+                val serviceIntent = Intent(context, ModelRuntimeService::class.java)
+                ContextCompat.startForegroundService(context, serviceIntent)
             }
             Result.success(Unit)
         }
@@ -339,6 +400,8 @@ class LlamaEngineManager(
                     output.append(token)
                 }
 
+                override fun onProgress(tokensGenerated: Int, tokensPerSecond: Float, processRssMb: Long) = Unit
+
                 override fun onCompleted(tokensGenerated: Int, tokensPerSecond: Float) {
                     generatedTokens = tokensGenerated
                     tps = tokensPerSecond
@@ -359,7 +422,7 @@ class LlamaEngineManager(
         return Result.success(tps)
     }
 
-    suspend fun unloadCurrentModel() = withContext(Dispatchers.IO) {
+    suspend fun unloadCurrentModel(noticeMessage: String? = null) = withContext(Dispatchers.IO) {
         engineMutex.withLock {
             if (nativeHandle != 0L) {
                 _runtimeState.update { it.copy(phase = EnginePhase.UNLOADING) }
@@ -373,8 +436,16 @@ class LlamaEngineManager(
                 it.copy(
                     phase = EnginePhase.IDLE,
                     activeModelId = null,
-                    activeModelName = null
+                    activeModelName = null,
+                    flashAttentionActive = false,
+                    kvCacheQ8Active = false,
+                    generatedTokensCount = 0,
+                    foregroundServiceActive = false,
+                    lastRuntimeNotice = noticeMessage ?: it.lastRuntimeNotice
                 )
+            }
+            runCatching {
+                context.stopService(Intent(context, ModelRuntimeService::class.java))
             }
         }
     }
@@ -420,7 +491,13 @@ class LlamaEngineManager(
 
         withContext(Dispatchers.IO) {
             engineMutex.withLock {
-                _runtimeState.update { it.copy(phase = EnginePhase.GENERATING) }
+                _runtimeState.update {
+                    it.copy(
+                        phase = EnginePhase.GENERATING,
+                        generatedTokensCount = 0,
+                        lastTokensPerSecond = 0f
+                    )
+                }
                 try {
                     LlamaJniBridge.nativeGenerateCompletion(
                         handle = currentHandle,
@@ -434,11 +511,29 @@ class LlamaEngineManager(
                                 trySend(EngineStreamEvent.Token(token))
                             }
 
+                            override fun onProgress(
+                                tokensGenerated: Int,
+                                tokensPerSecond: Float,
+                                processRssMb: Long
+                            ) {
+                                val (availMb, totalMb) = GgufInspector.queryDeviceMemoryMb(context)
+                                _runtimeState.update { state ->
+                                    state.copy(
+                                        generatedTokensCount = tokensGenerated,
+                                        lastTokensPerSecond = tokensPerSecond,
+                                        processRamMb = if (processRssMb > 0L) processRssMb else state.processRamMb,
+                                        availableRamMb = availMb,
+                                        totalRamMb = totalMb
+                                    )
+                                }
+                            }
+
                             override fun onCompleted(tokensGenerated: Int, tokensPerSecond: Float) {
                                 refreshDeviceMemory()
                                 _runtimeState.update {
                                     it.copy(
                                         phase = EnginePhase.READY,
+                                        generatedTokensCount = tokensGenerated,
                                         lastTokensPerSecond = tokensPerSecond
                                     )
                                 }

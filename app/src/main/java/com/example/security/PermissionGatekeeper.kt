@@ -29,9 +29,12 @@ class PermissionGatekeeper(
         return when (toolKind) {
             ToolKind.FILE_LIST,
             ToolKind.FILE_READ,
+            ToolKind.PROJECT_SEARCH,
             ToolKind.MEMORY_SEARCH,
             ToolKind.MEMORY_SAVE -> ToolRiskLevel.LOW
-            ToolKind.FILE_WRITE -> ToolRiskLevel.MEDIUM
+            ToolKind.FILE_WRITE,
+            ToolKind.PROJECT_MANAGE,
+            ToolKind.TEST_RUN -> ToolRiskLevel.MEDIUM
             ToolKind.FILE_DELETE,
             ToolKind.SHELL_EXEC,
             ToolKind.PYTHON_EXEC -> ToolRiskLevel.HIGH

@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -28,6 +29,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -35,6 +37,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.database.EngineSettings
 import com.example.core.database.ToolPermissionPolicyEntity
+import com.example.core.database.recommendedCpuThreads
+import com.example.core.model.EngineRuntimeState
 import com.example.core.model.ToolKind
 import com.example.core.model.ToolPermissionMode
 import kotlin.math.roundToInt
@@ -44,17 +48,30 @@ import kotlin.math.roundToInt
 fun SecurityPolicyScreen(
     policies: List<ToolPermissionPolicyEntity>,
     settings: EngineSettings,
+    runtimeState: EngineRuntimeState,
     onUpdateToolPolicy: (ToolKind, ToolPermissionMode) -> Unit,
     onResetSessionApprovals: () -> Unit,
     onClearWorkspace: () -> Unit,
     onUpdateContextTokens: (Int) -> Unit,
     onUpdateThreadCount: (Int) -> Unit,
+    onUpdateFlashAttention: (Boolean) -> Unit,
+    onUpdateKvCacheQ8: (Boolean) -> Unit,
     onUpdateTemperature: (Float) -> Unit,
     onUpdateMaxSteps: (Int) -> Unit,
     onUpdateAutoInjectMemory: (Boolean) -> Unit,
     onUpdateDarkTheme: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val cpuCores = remember { Runtime.getRuntime().availableProcessors().coerceAtLeast(1) }
+    val maxThreadsSlider = cpuCores.coerceIn(4, 16)
+    val recommendedThreads = remember(cpuCores) { recommendedCpuThreads(cpuCores) }
+    val threadPresets = remember(cpuCores, recommendedThreads) {
+        listOf(2, 4, recommendedThreads, 6, 8, cpuCores)
+            .filter { it in 1..maxThreadsSlider }
+            .distinct()
+            .sorted()
+    }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -78,20 +95,29 @@ fun SecurityPolicyScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.Default.Speed, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Text(
-                            text = "إعدادات المحرك والوكيل المحلي",
+                            text = "تسريع الاستدلال وإعدادات المحرك المحلي",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
                     }
 
                     // Context Tokens
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "طول نافذة السياق (n_ctx): ${settings.contextTokens} رمز",
+                            text = "طول نافذة السياق (n_ctx): ${settings.contextTokens} رمز (الافتراضي الموصى به 2048–4096)",
                             style = MaterialTheme.typography.bodyMedium
                         )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(2048, 4096, 8192).forEach { preset ->
+                                FilterChip(
+                                    selected = settings.contextTokens == preset,
+                                    onClick = { onUpdateContextTokens(preset) },
+                                    label = { Text("$preset") }
+                                )
+                            }
+                        }
                         Slider(
                             value = settings.contextTokens.toFloat(),
                             onValueChange = { onUpdateContextTokens((it / 512f).roundToInt() * 512) },
@@ -100,18 +126,103 @@ fun SecurityPolicyScreen(
                         )
                     }
 
-                    // Thread count
-                    Column {
+                    // Thread count with device-core awareness
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "عدد خيوط المعالج (Threads): ${settings.threadCount}",
+                            text = "خيوط المعالج (Threads): ${settings.threadCount} من أصل $cpuCores نواة (الموصى به لهاتفك: $recommendedThreads)",
                             style = MaterialTheme.typography.bodyMedium
                         )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            threadPresets.forEach { preset ->
+                                val label = if (preset == recommendedThreads) "$preset (موصى به)" else "$preset"
+                                FilterChip(
+                                    selected = settings.threadCount == preset,
+                                    onClick = { onUpdateThreadCount(preset) },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
                         Slider(
-                            value = settings.threadCount.toFloat(),
+                            value = settings.threadCount.toFloat().coerceIn(1f, maxThreadsSlider.toFloat()),
                             onValueChange = { onUpdateThreadCount(it.roundToInt()) },
-                            valueRange = 1f..8f,
-                            steps = 6
+                            valueRange = 1f..maxThreadsSlider.toFloat(),
+                            steps = (maxThreadsSlider - 2).coerceAtLeast(0)
                         )
+                    }
+
+                    // Flash Attention
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Flash Attention", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "تسريع الانتباه وتقليل الذاكرة الوسيطة (يُفعّل مع تحميل النموذج التالي)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.flashAttentionEnabled,
+                            onCheckedChange = onUpdateFlashAttention,
+                            modifier = Modifier.testTag("flash_attention_switch")
+                        )
+                    }
+
+                    // KV Cache Q8_0
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("تكميم ذاكرة السياق KV Cache (Q8_0)", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "يخفض استهلاك RAM لذاكرة K/V بنحو النصف دون فقدان ملحوظ في الدقة",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.kvCacheQuantizedQ8,
+                            onCheckedChange = onUpdateKvCacheQ8,
+                            modifier = Modifier.testTag("kv_q8_switch")
+                        )
+                    }
+
+                    // Honest Hardware & Vulkan GPU Status Summary
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        shape = MaterialTheme.shapes.medium
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = if (runtimeState.supportsGpuOffload) {
+                                    "تسريع GPU (Vulkan): متاح ومفعّل"
+                                } else {
+                                    "تسريع GPU (Vulkan): غير مفعّل في هذه الحزمة"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            Text(
+                                text = if (runtimeState.supportsGpuOffload) {
+                                    runtimeState.nativeStatusMessage
+                                } else {
+                                    "يعتمد المحرك حالياً على حزم ARM64 CPU SIMD الديناميكية (DOTPROD / FP16 / I8MM). تجميع Vulkan GPU للأندرويد يتطلب أداة glslc ومترجم مضيف C++ غير متوفرين في بيئة البناء الحالية."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
 
                     // Temperature
@@ -212,11 +323,17 @@ fun SecurityPolicyScreen(
         }
 
         item {
-            Text(
-                text = "سياسات الصلاحيات لكل أداة",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                Text(
+                    text = "سياسات الصلاحيات لكل أداة",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         items(policies, key = { it.toolKind.name }) { policy ->

@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,25 +15,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Science
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -55,60 +64,143 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.SandboxUiState
 import com.example.ui.components.LtrCodeSurface
+import com.example.ui.components.StatusPill
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
 @Composable
 fun ToolsSandboxScreen(
     sandboxState: SandboxUiState,
-    onPythonCodeChange: (String) -> Unit,
-    onRunPython: () -> Unit,
-    onShellInputChange: (String) -> Unit,
-    onRunShell: () -> Unit,
+    onCreateProject: (String) -> Unit,
+    onSelectProject: (String) -> Unit,
+    onDeleteProject: (String) -> Unit,
+    onCreateFolder: (String) -> Unit,
     onRefreshFiles: () -> Unit,
     onOpenFile: (String) -> Unit,
-    onSaveFile: (String, String) -> Unit,
+    onEditorContentChange: (String) -> Unit,
+    onSaveActiveEditorFile: () -> Unit,
+    onRunEditorPythonFile: () -> Unit,
+    onSaveNewFile: (String, String) -> Unit,
     onDeleteFile: (String) -> Unit,
+    onPythonCodeChange: (String) -> Unit,
+    onRunPython: () -> Unit,
+    onTestPatternChange: (String) -> Unit,
+    onRunTests: () -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onRunProjectSearch: () -> Unit,
+    onShellInputChange: (String) -> Unit,
+    onRunShell: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showNewFileDialog by rememberSaveable { mutableStateOf(false) }
+    var showNewFolderDialog by rememberSaveable { mutableStateOf(false) }
+    var showNewProjectDialog by rememberSaveable { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxSize()) {
-        PrimaryTabRow(selectedTabIndex = selectedTab) {
+        // Project Management Bar
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = sandboxState.activeProject.isBlank(),
+                        onClick = { onSelectProject("") },
+                        label = { Text("عام") }
+                    )
+                    sandboxState.projects.forEach { proj ->
+                        FilterChip(
+                            selected = sandboxState.activeProject == proj.name,
+                            onClick = { onSelectProject(proj.name) },
+                            label = { Text("${proj.name} (${proj.fileCount})") }
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = { showNewProjectDialog = true },
+                    modifier = Modifier.testTag("create_project_button")
+                ) {
+                    Icon(Icons.Default.CreateNewFolder, contentDescription = "مشروع جديد")
+                }
+                if (sandboxState.activeProject.isNotBlank()) {
+                    IconButton(onClick = { onDeleteProject(sandboxState.activeProject) }) {
+                        Icon(
+                            Icons.Default.DeleteOutline,
+                            contentDescription = "حذف المشروع النشط",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
+
+        PrimaryScrollableTabRow(selectedTabIndex = selectedTab) {
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
-                text = { Text("بايثون 3.11") },
-                icon = { Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                text = { Text("المحرر والملفات") },
+                icon = { Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(18.dp)) }
             )
             Tab(
                 selected = selectedTab == 1,
                 onClick = { selectedTab = 1 },
-                text = { Text("الملفات") },
-                icon = { Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                text = { Text("بايثون والاختبارات") },
+                icon = { Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(18.dp)) }
             )
             Tab(
                 selected = selectedTab == 2,
                 onClick = { selectedTab = 2 },
+                text = { Text("البحث بالمشروع") },
+                icon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) }
+            )
+            Tab(
+                selected = selectedTab == 3,
+                onClick = { selectedTab = 3 },
                 text = { Text("الطرفية") },
                 icon = { Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp)) }
             )
         }
 
         when (selectedTab) {
-            0 -> PythonSandboxTab(
-                code = sandboxState.pythonCode,
-                output = sandboxState.pythonOutput,
-                isRunning = sandboxState.pythonRunning,
-                onCodeChange = onPythonCodeChange,
-                onRun = onRunPython
-            )
-            1 -> FilesSandboxTab(
+            0 -> FilesAndCodeEditorTab(
                 state = sandboxState,
                 onRefresh = onRefreshFiles,
                 onOpenFile = onOpenFile,
+                onEditorContentChange = onEditorContentChange,
+                onSaveActiveFile = onSaveActiveEditorFile,
+                onRunPythonFile = onRunEditorPythonFile,
                 onDeleteFile = onDeleteFile,
-                onNewFileClick = { showNewFileDialog = true }
+                onNewFileClick = { showNewFileDialog = true },
+                onNewFolderClick = { showNewFolderDialog = true }
+            )
+            1 -> PythonAndTestsTab(
+                state = sandboxState,
+                onCodeChange = onPythonCodeChange,
+                onRunPython = onRunPython,
+                onPatternChange = onTestPatternChange,
+                onRunTests = onRunTests
+            )
+            2 -> ProjectSearchTab(
+                state = sandboxState,
+                onQueryChange = onSearchQueryChange,
+                onSearch = onRunProjectSearch,
+                onOpenHitFile = { path ->
+                    onOpenFile(path)
+                    selectedTab = 0
+                }
             )
             else -> TerminalSandboxTab(
                 history = sandboxState.shellHistory,
@@ -124,95 +216,54 @@ fun ToolsSandboxScreen(
             onDismiss = { showNewFileDialog = false },
             onConfirm = { name, content ->
                 showNewFileDialog = false
-                onSaveFile(name, content)
+                onSaveNewFile(name, content)
+            }
+        )
+    }
+
+    if (showNewFolderDialog) {
+        SimpleNameDialog(
+            title = "إنشاء مجلد جديد",
+            label = "مسار المجلد (مثال: src/utils)",
+            defaultVal = "src",
+            onDismiss = { showNewFolderDialog = false },
+            onConfirm = { path ->
+                showNewFolderDialog = false
+                onCreateFolder(path)
+            }
+        )
+    }
+
+    if (showNewProjectDialog) {
+        SimpleNameDialog(
+            title = "إنشاء مشروع جديد",
+            label = "اسم المشروع (بالإنجليزية أو بدون مسافات معقدة)",
+            defaultVal = "my_project",
+            onDismiss = { showNewProjectDialog = false },
+            onConfirm = { name ->
+                showNewProjectDialog = false
+                onCreateProject(name)
             }
         )
     }
 }
 
 @Composable
-private fun PythonSandboxTab(
-    code: String,
-    output: String,
-    isRunning: Boolean,
-    onCodeChange: (String) -> Unit,
-    onRun: () -> Unit
-) {
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            Text(
-                text = "بيئة CPython 3.11 المحلية (Chaquopy)",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = "تُنفَّذ الشيفرة محلياً داخل مجلد مساحة العمل المعزول (agent_workspace) وتخضع لبوابة الصلاحيات.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        item {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                OutlinedTextField(
-                    value = code,
-                    onValueChange = onCodeChange,
-                    label = { Text("Python Code") },
-                    textStyle = TextStyle(
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontSize = 13.sp,
-                        lineHeight = 20.sp
-                    ),
-                    minLines = 6,
-                    maxLines = 12,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("python_code_input")
-                )
-            }
-        }
-        item {
-            Button(
-                onClick = onRun,
-                enabled = !isRunning && code.isNotBlank(),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("run_python_button")
-            ) {
-                if (isRunning) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                }
-                Spacer(Modifier.width(8.dp))
-                Text(if (isRunning) "جاري التنفيذ..." else "تشغيل الشيفرة محلياً")
-            }
-        }
-        if (output.isNotBlank()) {
-            item {
-                LtrCodeSurface(code = output, label = "stdout / stderr")
-            }
-        }
-    }
-}
-
-@Composable
-private fun FilesSandboxTab(
+private fun FilesAndCodeEditorTab(
     state: SandboxUiState,
     onRefresh: () -> Unit,
     onOpenFile: (String) -> Unit,
+    onEditorContentChange: (String) -> Unit,
+    onSaveActiveFile: () -> Unit,
+    onRunPythonFile: () -> Unit,
     onDeleteFile: (String) -> Unit,
-    onNewFileClick: () -> Unit
+    onNewFileClick: () -> Unit,
+    onNewFolderClick: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
+            .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
@@ -228,8 +279,14 @@ private fun FilesSandboxTab(
                         .testTag("new_workspace_file_button")
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("إنشاء ملف جديد")
+                    Spacer(Modifier.width(4.dp))
+                    Text("ملف جديد")
+                }
+                OutlinedButton(
+                    onClick = onNewFolderClick,
+                    modifier = Modifier.testTag("new_workspace_folder_button")
+                ) {
+                    Icon(Icons.Default.CreateNewFolder, contentDescription = "مجلد جديد")
                 }
                 OutlinedButton(
                     onClick = onRefresh,
@@ -239,6 +296,100 @@ private fun FilesSandboxTab(
                 }
             }
         }
+
+        if (state.selectedFileName != null) {
+            item(key = "code_editor_panel") {
+                val lineCount = state.selectedFileContent.lines().size.coerceAtLeast(1)
+                val isPython = state.selectedFileName.endsWith(".py", ignoreCase = true)
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = MaterialTheme.shapes.large,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Code, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    text = state.selectedFileName + if (state.editorDirty) " •" else "",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            StatusPill(
+                                text = "$lineCount أسطر",
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = state.selectedFileContent,
+                                onValueChange = onEditorContentChange,
+                                textStyle = TextStyle(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 13.sp,
+                                    lineHeight = 20.sp
+                                ),
+                                minLines = 8,
+                                maxLines = 18,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("code_editor_textfield")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onSaveActiveFile,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("save_editor_file_button")
+                            ) {
+                                Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("حفظ التعديل")
+                            }
+                            if (isPython) {
+                                OutlinedButton(
+                                    onClick = onRunPythonFile,
+                                    enabled = !state.pythonRunning,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("run_editor_python_button")
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("تشغيل .py")
+                                }
+                            }
+                        }
+
+                        if (state.pythonOutput.isNotBlank()) {
+                            LtrCodeSurface(code = state.pythonOutput, label = "مخرجات التشغيل")
+                        }
+                    }
+                }
+            }
+        }
+
         if (state.workspaceFiles.isEmpty()) {
             item {
                 Surface(
@@ -247,7 +398,7 @@ private fun FilesSandboxTab(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
                     Text(
-                        text = "مساحة العمل المعزولة فارغة حالياً. أنشئ ملفاً أو اطلب من الوكيل إنشاء ملفات ونتائج بايثون هنا.",
+                        text = "المجلد النشط فارغ حالياً. أنشئ ملفاً أو مجلداً أو اطلب من الوكيل بناء مشروعك هنا.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(16.dp)
@@ -256,11 +407,15 @@ private fun FilesSandboxTab(
             }
         } else {
             items(state.workspaceFiles, key = { it.relativePath }) { item ->
+                val isSelected = state.selectedFileName == item.relativePath
                 Surface(
                     onClick = { if (!item.isDirectory) onOpenFile(item.relativePath) },
-                    color = MaterialTheme.colorScheme.surface,
+                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surface,
                     shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                    )
                 ) {
                     Row(
                         modifier = Modifier
@@ -291,7 +446,7 @@ private fun FilesSandboxTab(
                         IconButton(onClick = { onDeleteFile(item.relativePath) }) {
                             Icon(
                                 imageVector = Icons.Default.DeleteOutline,
-                                contentDescription = "حذف الملف",
+                                contentDescription = "حذف",
                                 tint = MaterialTheme.colorScheme.error
                             )
                         }
@@ -299,12 +454,230 @@ private fun FilesSandboxTab(
                 }
             }
         }
-        if (state.selectedFileName != null) {
-            item {
-                LtrCodeSurface(
-                    code = state.selectedFileContent,
-                    label = state.selectedFileName
+    }
+}
+
+@Composable
+private fun PythonAndTestsTab(
+    state: SandboxUiState,
+    onCodeChange: (String) -> Unit,
+    onRunPython: () -> Unit,
+    onPatternChange: (String) -> Unit,
+    onRunTests: () -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Test Runner Section
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = MaterialTheme.shapes.large,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "مُشغّل اختبارات بايثون (unittest)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        state.testLastPassed?.let { passed ->
+                            StatusPill(
+                                text = if (passed) "نجحت الاختبارات" else "يوجد فشل/أخطاء",
+                                containerColor = if (passed) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                                contentColor = if (passed) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = state.testPattern,
+                                onValueChange = onPatternChange,
+                                label = { Text("Pattern") },
+                                singleLine = true,
+                                textStyle = TextStyle(fontFamily = JetBrainsMonoFontFamily, fontSize = 13.sp),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Button(
+                            onClick = onRunTests,
+                            enabled = !state.testRunning,
+                            modifier = Modifier.testTag("run_tests_button")
+                        ) {
+                            if (state.testRunning) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text("تشغيل")
+                        }
+                    }
+                    if (state.testOutput.isNotBlank()) {
+                        LtrCodeSurface(code = state.testOutput, label = "تقرير unittest الحقيقي")
+                    }
+                }
+            }
+        }
+
+        // Interactive Python 3.11 Section
+        item {
+            Text(
+                text = "وحدة تنفيذ Python 3.11 (Chaquopy)",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        item {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                OutlinedTextField(
+                    value = state.pythonCode,
+                    onValueChange = onCodeChange,
+                    label = { Text("Python Code") },
+                    textStyle = TextStyle(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 13.sp,
+                        lineHeight = 20.sp
+                    ),
+                    minLines = 6,
+                    maxLines = 12,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("python_code_input")
                 )
+            }
+        }
+        item {
+            Button(
+                onClick = onRunPython,
+                enabled = !state.pythonRunning && state.pythonCode.isNotBlank(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("run_python_button")
+            ) {
+                if (state.pythonRunning) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(if (state.pythonRunning) "جاري التنفيذ..." else "تشغيل الشيفرة محلياً")
+            }
+        }
+        if (state.pythonOutput.isNotBlank()) {
+            item {
+                LtrCodeSurface(code = state.pythonOutput, label = "stdout / stderr")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProjectSearchTab(
+    state: SandboxUiState,
+    onQueryChange: (String) -> Unit,
+    onSearch: () -> Unit,
+    onOpenHitFile: (String) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = state.searchQuery,
+                    onValueChange = onQueryChange,
+                    placeholder = { Text("ابحث داخل ملفات المشروع النشط...") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("project_search_input")
+                )
+                Button(
+                    onClick = onSearch,
+                    enabled = state.searchQuery.isNotBlank() && !state.isSearching,
+                    modifier = Modifier
+                        .height(52.dp)
+                        .testTag("project_search_button")
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = "بحث")
+                }
+            }
+        }
+        if (state.searchHits.isEmpty()) {
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    Text(
+                        text = if (state.searchQuery.isBlank()) {
+                            "أدخل كلمة أو اسم دالة للبحث داخل جميع الملفات النصية والبرمجية في المشروع النشط."
+                        } else {
+                            "لا توجد نتائج مطابقة."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+        } else {
+            items(state.searchHits) { hit ->
+                Surface(
+                    onClick = { onOpenHitFile(hit.relativePath) },
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "${hit.relativePath} : سطر ${hit.lineNumber}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = hit.lineText,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -320,7 +693,7 @@ private fun TerminalSandboxTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
+            .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text(
@@ -370,12 +743,12 @@ private fun NewWorkspaceFileDialog(
     onDismiss: () -> Unit,
     onConfirm: (String, String) -> Unit
 ) {
-    var fileName by rememberSaveable { mutableStateOf("notes.txt") }
+    var fileName by rememberSaveable { mutableStateOf("main.py") }
     var fileContent by rememberSaveable { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("إنشاء ملف في مساحة العمل") },
+        title = { Text("إنشاء ملف في المشروع") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
@@ -401,6 +774,40 @@ private fun NewWorkspaceFileDialog(
                 onClick = { if (fileName.isNotBlank()) onConfirm(fileName.trim(), fileContent) }
             ) {
                 Text("حفظ")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("إلغاء") }
+        }
+    )
+}
+
+@Composable
+private fun SimpleNameDialog(
+    title: String,
+    label: String,
+    defaultVal: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var text by rememberSaveable { mutableStateOf(defaultVal) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text(label) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { if (text.isNotBlank()) onConfirm(text.trim()) }) {
+                Text("تأكيد")
             }
         },
         dismissButton = {

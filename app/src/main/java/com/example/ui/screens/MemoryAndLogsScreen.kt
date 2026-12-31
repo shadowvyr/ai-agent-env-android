@@ -288,10 +288,23 @@ private fun TaskRunsTab(taskRuns: List<AgentTaskRunEntity>) {
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "${run.modelName} • ${run.stepsSummary}",
+                            text = "${run.modelName} • التقدم: ${run.progressPercent}%" +
+                                if (run.retryCount > 0) " • محاولات إصلاح: ${run.retryCount}" else "",
                             style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                        Text(
+                            text = run.stepsSummary,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (run.lastError.isNotBlank()) {
+                            Text(
+                                text = "آخر خطأ: ${run.lastError}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                         if (run.finalOutput.isNotBlank()) {
                             Text(text = run.finalOutput, style = MaterialTheme.typography.bodyMedium)
                         }

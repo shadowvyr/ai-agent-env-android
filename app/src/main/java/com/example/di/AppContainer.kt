@@ -8,6 +8,7 @@ import com.example.core.database.SettingsPreferencesStore
 import com.example.engine.LlamaEngineManager
 import com.example.engine.ModelImportManager
 import com.example.security.PermissionGatekeeper
+import com.example.tools.AttachmentIntakeManager
 import com.example.tools.PythonExecutionTool
 import com.example.tools.RestrictedShellTool
 import com.example.tools.ToolManager
@@ -25,7 +26,12 @@ class AppContainer(context: Context) {
     val engineManager: LlamaEngineManager by lazy { LlamaEngineManager(appContext, repository) }
 
     val fileTool: WorkspaceFileTool by lazy { WorkspaceFileTool(appContext) }
-    val pythonTool: PythonExecutionTool by lazy { PythonExecutionTool(appContext, fileTool.workspaceRoot) }
+    val attachmentIntakeManager: AttachmentIntakeManager by lazy {
+        AttachmentIntakeManager(appContext, fileTool)
+    }
+    val pythonTool: PythonExecutionTool by lazy {
+        PythonExecutionTool(appContext) { fileTool.activeWorkingDir }
+    }
     val shellTool: RestrictedShellTool by lazy { RestrictedShellTool(fileTool) }
     val toolManager: ToolManager by lazy {
         ToolManager(

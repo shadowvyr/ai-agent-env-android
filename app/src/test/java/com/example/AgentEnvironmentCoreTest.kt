@@ -1,18 +1,46 @@
 package com.example
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import android.net.Uri
+import com.example.agent.AgentOrchestrator
 import com.example.agent.AgentParsedAction
+import com.example.agent.AgentProgressCalculator
+import com.example.agent.PythonAgentAction
+import com.example.agent.PythonCodeBlockParser
+import com.example.agent.PythonCodeSafetyInspector
 import com.example.agent.ToolCallParser
+import com.example.core.database.AgentDatabase
+import com.example.core.database.AgentRepository
+import com.example.core.database.recommendedCpuThreads
+import com.example.core.model.AgentPlanStep
 import com.example.core.model.CompatibilityStatus
+import com.example.core.model.MemoryCategory
+import com.example.core.model.MessageRole
+import com.example.core.model.PlanStepStatus
 import com.example.core.model.PromptTemplateFormat
 import com.example.core.model.ToolKind
+import com.example.core.model.WorkspaceAttachment
 import com.example.engine.GgufInspector
+import com.example.engine.LlamaEngineManager
 import com.example.engine.PromptMessage
 import com.example.engine.PromptTemplateAdapter
+import com.example.engine.ThinkTagStreamFilter
+import com.example.security.PermissionGatekeeper
+import com.example.service.ModelRuntimeService
+import com.example.tools.AttachmentIntakeManager
+import com.example.tools.PythonExecutionTool
 import com.example.tools.RestrictedShellTool
+import com.example.tools.ToolManager
 import com.example.tools.WorkspaceFileTool
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -219,6 +247,294 @@ class AgentEnvironmentCoreTest {
         )
         assertTrue("<|im_start|>system\nSYS<|im_end|>" in formatted)
         assertTrue(formatted.endsWith("<|im_start|>assistant\n"))
+    }
+
+    @Test
+    fun `think tag stream filter hides split tags across chunks while keeping thought trace`() {
+        val filter = ThinkTagStreamFilter()
+        val visible = StringBuilder()
+        val thought = StringBuilder()
+
+        val chunks = listOf("<thi", "nk>تحليل ", "المسألة خطوة بخطوة</th", "ink>\n\nالإجابة ", "النهائية < 5.")
+        for (c in chunks) {
+            val out = filter.processChunk(c)
+            visible.append(out.visibleDelta)
+            thought.append(out.thoughtDelta)
+        }
+        val tail = filter.flush()
+        visible.append(tail.visibleDelta)
+        thought.append(tail.thoughtDelta)
+
+        assertEquals("الإجابة النهائية < 5.", visible.toString())
+        assertEquals("تحليل المسألة خطوة بخطوة", thought.toString())
+        assertFalse("<think>" in visible.toString())
+        assertFalse("</think>" in visible.toString())
+
+        val (parsedVis, parsedThought) = ThinkTagStreamFilter.parseFinal("خطة داخلية</think>\nممتاز")
+        assertEquals("ممتاز", parsedVis)
+        assertEquals("خطة داخلية", parsedThought)
+    }
+
+    @Test
+    fun `recommended cpu threads and q8 kv cache estimation match mobile optimization targets`() {
+        assertEquals(6, recommendedCpuThreads(8))
+        assertEquals(4, recommendedCpuThreads(6))
+        val ramQ8 = GgufInspector.estimateMemoryMb(
+            fileSizeBytes = 2_740L * 1024L * 1024L,
+            architecture = "qwen35",
+            effectiveContextTokens = 4096,
+            blockCount = 32,
+            embeddingLength = 2560,
+            headCount = 16,
+            headCountKv = 4,
+            keyLength = 256,
+            fullAttentionInterval = 4,
+            ssmInnerSize = 4096,
+            kvQuantizedQ8 = true
+        )
+        val ramF16 = GgufInspector.estimateMemoryMb(
+            fileSizeBytes = 2_740L * 1024L * 1024L,
+            architecture = "qwen35",
+            effectiveContextTokens = 4096,
+            blockCount = 32,
+            embeddingLength = 2560,
+            headCount = 16,
+            headCountKv = 4,
+            keyLength = 256,
+            fullAttentionInterval = 4,
+            ssmInnerSize = 4096,
+            kvQuantizedQ8 = false
+        )
+        assertTrue("Expected Q8 KV cache ($ramQ8 MB) < F16 KV cache ($ramF16 MB)", ramQ8 < ramF16)
+    }
+
+    @Test
+    fun `workspace projects, folders, and project search operate strictly within sandbox`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fileTool = WorkspaceFileTool(context)
+        fileTool.clearWorkspace()
+
+        fileTool.createProject("alpha_proj")
+        fileTool.createDirectory("src")
+        fileTool.writeFile("src/calc.py", "def add(a, b):\n    return a + b\n")
+        fileTool.writeFile("tests/test_calc.py", "import unittest\nfrom src.calc import add\n")
+
+        val projects = fileTool.listProjects()
+        assertEquals(1, projects.size)
+        assertEquals("alpha_proj", projects.first().name)
+        assertEquals(2, projects.first().fileCount)
+
+        val hits = fileTool.searchInFiles("def add")
+        assertEquals(1, hits.size)
+        assertEquals("src/calc.py", hits.first().relativePath)
+        assertEquals(1, hits.first().lineNumber)
+
+        fileTool.deleteProject("alpha_proj")
+        assertEquals("", fileTool.activeProjectName)
+    }
+
+    @Test
+    fun `agent parser extracts plan steps and progress calculator computes true fraction`() {
+        val planTurn = """
+            {"thought": "تحليل المهمة", "plan": ["فحص الملفات", "كتابة الاختبار", "تشغيل unittest"], "tool": "project_search", "args": {"query": "def add"}}
+        """.trimIndent()
+        val parsed = ToolCallParser.parse(planTurn)
+        assertTrue(parsed is AgentParsedAction.ToolCall)
+        val call = parsed as AgentParsedAction.ToolCall
+        assertEquals(ToolKind.PROJECT_SEARCH, call.toolKind)
+        assertEquals(3, call.planSteps.size)
+
+        val steps = listOf(
+            AgentPlanStep(1, "Step 1", status = PlanStepStatus.COMPLETED),
+            AgentPlanStep(2, "Step 2", status = PlanStepStatus.IN_PROGRESS),
+            AgentPlanStep(3, "Step 3", status = PlanStepStatus.PENDING)
+        )
+        assertEquals(33, AgentProgressCalculator.computePercent(steps, verifiedCompleted = false))
+        assertEquals(100, AgentProgressCalculator.computePercent(steps, verifiedCompleted = true))
+    }
+
+    @Test
+    fun `repository preserves session mode and model on message append and retrieves keyword memory`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AgentDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = AgentRepository(db)
+            repo.ensureDefaultPolicies()
+            val sid = repo.createNewSession(
+                title = "محادثة جديدة #1",
+                modelId = "qwen35-4b",
+                isAgentMode = false,
+                activeProject = "demo_proj"
+            )
+            repo.appendMessage(sid, MessageRole.USER, "اشرح لي دالة الفرز السريع في بايثون")
+
+            val reloaded = repo.getSession(sid)!!
+            assertEquals("qwen35-4b", reloaded.modelId)
+            assertFalse("appending message must preserve DIRECT_CHAT mode", reloaded.isAgentMode)
+            assertEquals("demo_proj", reloaded.activeProject)
+            assertTrue(reloaded.title.contains("اشرح لي"))
+
+            repo.saveMemory("لغة بايثون", "استخدم بايثون 3.11 دائماً", MemoryCategory.PREFERENCE, "python")
+            val hits = repo.searchRelevantMemories("دالة في بايثون")
+            assertTrue(hits.any { it.title == "لغة بايثون" })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `foreground service manifest configuration and engine memory pressure check pass`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val svcInfo = context.packageManager.getServiceInfo(
+            Intent(context, ModelRuntimeService::class.java).component!!,
+            0
+        )
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, svcInfo.foregroundServiceType)
+
+        val db = Room.inMemoryDatabaseBuilder(context, AgentDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val engine = LlamaEngineManager(context, AgentRepository(db))
+            @Suppress("DEPRECATION")
+            engine.handleSystemMemoryPressure(ComponentCallbacks2.TRIM_MEMORY_COMPLETE, isLowMemory = true)
+            assertEquals(com.example.core.model.EnginePhase.IDLE, engine.runtimeState.value.phase)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `attachment intake copies document into sandbox and persists message attachments and produced files`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fileTool = WorkspaceFileTool(context)
+        fileTool.clearWorkspace()
+        fileTool.createProject("analysis_proj")
+
+        val sourceFile = File(context.cacheDir, "sample_data.csv")
+        sourceFile.writeText("item,qty\napple,12\norange,7\n")
+
+        val intake = AttachmentIntakeManager(context, fileTool)
+        val result = intake.ingestUri(Uri.fromFile(sourceFile), forceImage = false)
+        assertTrue(result.isSuccess)
+        val attachment = result.getOrThrow()
+        assertFalse(attachment.isImage)
+        assertTrue(attachment.workspaceRelativePath.startsWith("attachments/"))
+        assertTrue(attachment.previewText.contains("apple,12"))
+        assertTrue(intake.resolveAttachmentFile(attachment).exists())
+
+        val db = Room.inMemoryDatabaseBuilder(context, AgentDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = AgentRepository(db)
+            val sid = repo.ensureDefaultSession("qwen35-4b")
+            val attJson = Json.encodeToString(listOf(attachment))
+            val prodJson = Json.encodeToString(listOf("report.txt", "analyze.py"))
+            repo.appendMessage(sid, MessageRole.USER, "حلل الملف المرفق", attachmentsJson = attJson)
+            repo.appendMessage(sid, MessageRole.ASSISTANT, "تم إنشاء التقرير", producedFilesJson = prodJson)
+
+            val saved = repo.observeMessages(sid).first()
+            assertEquals(2, saved.size)
+            val decodedAtt = Json.decodeFromString<List<WorkspaceAttachment>>(saved[0].attachmentsJson)
+            val decodedProd = Json.decodeFromString<List<String>>(saved[1].producedFilesJson)
+            assertEquals("sample_data.csv", decodedAtt.first().displayName)
+            assertEquals(listOf("report.txt", "analyze.py"), decodedProd)
+
+            val orchestrator = AgentOrchestrator(
+                repository = repo,
+                engineManager = LlamaEngineManager(context, repo),
+                toolManager = ToolManager(
+                    repository = repo,
+                    gatekeeper = PermissionGatekeeper(repo),
+                    fileTool = fileTool,
+                    pythonTool = PythonExecutionTool(context) { fileTool.activeWorkingDir },
+                    shellTool = RestrictedShellTool(fileTool)
+                )
+            )
+            val unifiedPrompt = orchestrator.buildSystemPrompt(
+                memories = emptyList(),
+                conversationContext = "",
+                activeProject = "analysis_proj"
+            )
+            assertTrue(unifiedPrompt.contains("General AI Agent"))
+            assertTrue(unifiedPrompt.contains("Python 3.11"))
+            assertTrue(unifiedPrompt.contains("write_file"))
+            assertTrue(unifiedPrompt.contains("run_unit_tests"))
+            assertTrue(unifiedPrompt.contains("المسار (أ)"))
+            assertTrue(unifiedPrompt.contains("لا تستخدم صيغة JSON"))
+        } finally {
+            db.close()
+            sourceFile.delete()
+        }
+    }
+
+    @Test
+    fun `python code block parser extracts runnable blocks and respects non-runnable directives`() {
+        val rawExec = """
+            سأقوم بإنشاء الملف والتحقق منه.
+            ```python
+            # plan: إنشاء الملف | قراءة الملف للتحقق
+            write_file("hello.txt", "مرحباً")
+            print(read_file("hello.txt"))
+            ```
+        """.trimIndent()
+        val parsedExec = PythonCodeBlockParser.parse(rawExec)
+        assertTrue(parsedExec is PythonAgentAction.ExecutePython)
+        val exec = parsedExec as PythonAgentAction.ExecutePython
+        assertEquals(listOf("إنشاء الملف", "قراءة الملف للتحقق"), exec.planSteps)
+        assertTrue(exec.code.contains("write_file"))
+        assertTrue(PythonCodeSafetyInspector.detectsFileWrite(exec.code))
+        assertTrue(PythonCodeSafetyInspector.detectsVerificationCall(exec.code))
+
+        val rawPlain = "المتوسط الحسابي يُحسب بقسمة مجموع القيم على عددها."
+        val parsedPlain = PythonCodeBlockParser.parse(rawPlain)
+        assertTrue(parsedPlain is PythonAgentAction.DirectAnswer)
+        assertEquals(rawPlain, (parsedPlain as PythonAgentAction.DirectAnswer).text)
+
+        val rawExample = """
+            هذا مثال توضيحي فقط:
+            ```python
+            # example
+            print("hello")
+            ```
+        """.trimIndent()
+        assertTrue(PythonCodeBlockParser.parse(rawExample) is PythonAgentAction.DirectAnswer)
+
+        val rawNoRun = """
+            ```py
+            # no-run
+            x = 1 + 2
+            ```
+        """.trimIndent()
+        assertTrue(PythonCodeBlockParser.parse(rawNoRun) is PythonAgentAction.DirectAnswer)
+    }
+
+    @Test
+    fun `python code safety inspector blocks subprocess and traversal and flags deletions`() {
+        val subprocessCheck = PythonCodeSafetyInspector.inspect("import subprocess\nsubprocess.run(['ls'])")
+        assertTrue(subprocessCheck.blockedReason != null)
+
+        val osSystemCheck = PythonCodeSafetyInspector.inspect("import os\nos.system('echo hi')")
+        assertTrue(osSystemCheck.blockedReason != null)
+
+        val traversalCheck = PythonCodeSafetyInspector.inspect("open('../secret.txt').read()")
+        assertTrue(traversalCheck.blockedReason != null)
+
+        val deleteFileCheck = PythonCodeSafetyInspector.inspect("import os\nos.remove('old.txt')")
+        assertTrue(deleteFileCheck.blockedReason == null)
+        assertTrue(deleteFileCheck.requiresDeleteApproval)
+
+        val rmtreeCheck = PythonCodeSafetyInspector.inspect("import shutil\nshutil.rmtree('tmp_dir')")
+        assertTrue(rmtreeCheck.requiresDeleteApproval)
+
+        val safeCheck = PythonCodeSafetyInspector.inspect(
+            "# os.remove('comment_only.txt')\nwrite_file('app.py', 'print(1)')\nrun_unit_tests()"
+        )
+        assertTrue(safeCheck.blockedReason == null)
+        assertFalse(safeCheck.requiresDeleteApproval)
     }
 
     private fun buildMinimalGgufV3(

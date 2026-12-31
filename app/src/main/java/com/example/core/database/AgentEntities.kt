@@ -43,6 +43,8 @@ data class ConversationSessionEntity(
     val title: String,
     val modelId: String?,
     val isAgentMode: Boolean,
+    val contextSummary: String = "",
+    val activeProject: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
@@ -67,6 +69,8 @@ data class ChatMessageEntity(
     val thoughtTrace: String? = null,
     val toolName: String? = null,
     val tokensPerSecond: Float = 0f,
+    val attachmentsJson: String = "[]",
+    val producedFilesJson: String = "[]",
     val createdAt: Long = System.currentTimeMillis()
 )
 
@@ -91,6 +95,10 @@ data class AgentTaskRunEntity(
     val status: AgentRunStatus,
     val stepsSummary: String,
     val finalOutput: String = "",
+    val planStepsJson: String = "[]",
+    val progressPercent: Int = 0,
+    val retryCount: Int = 0,
+    val lastError: String = "",
     val startedAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null
 )

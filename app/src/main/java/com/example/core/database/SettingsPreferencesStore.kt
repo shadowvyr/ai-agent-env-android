@@ -12,9 +12,21 @@ import kotlinx.coroutines.flow.map
 
 private val Context.agentSettingsDataStore by preferencesDataStore(name = "agent_environment_settings")
 
+fun recommendedCpuThreads(availableCores: Int = Runtime.getRuntime().availableProcessors()): Int {
+    val cores = availableCores.coerceAtLeast(1)
+    return when {
+        cores >= 8 -> 6
+        cores >= 6 -> 4
+        cores >= 4 -> 3
+        else -> cores
+    }
+}
+
 data class EngineSettings(
     val contextTokens: Int = 4096,
-    val threadCount: Int = 4,
+    val threadCount: Int = recommendedCpuThreads(),
+    val flashAttentionEnabled: Boolean = true,
+    val kvCacheQuantizedQ8: Boolean = true,
     val temperature: Float = 0.4f,
     val maxAgentSteps: Int = 6,
     val autoInjectMemory: Boolean = true,
@@ -26,6 +38,8 @@ class SettingsPreferencesStore(private val context: Context) {
     private object Keys {
         val CONTEXT_TOKENS = intPreferencesKey("context_tokens")
         val THREAD_COUNT = intPreferencesKey("thread_count")
+        val FLASH_ATTENTION_ENABLED = booleanPreferencesKey("flash_attention_enabled")
+        val KV_CACHE_Q8_ENABLED = booleanPreferencesKey("kv_cache_q8_enabled")
         val TEMPERATURE = floatPreferencesKey("temperature")
         val MAX_AGENT_STEPS = intPreferencesKey("max_agent_steps")
         val AUTO_INJECT_MEMORY = booleanPreferencesKey("auto_inject_memory")
@@ -33,10 +47,15 @@ class SettingsPreferencesStore(private val context: Context) {
         val LAST_ACTIVE_MODEL_ID = stringPreferencesKey("last_active_model_id")
     }
 
+    private val maxSupportedCores: Int
+        get() = Runtime.getRuntime().availableProcessors().coerceIn(4, 16)
+
     val settings: Flow<EngineSettings> = context.agentSettingsDataStore.data.map { prefs ->
         EngineSettings(
             contextTokens = (prefs[Keys.CONTEXT_TOKENS] ?: 4096).coerceIn(512, 8192),
-            threadCount = prefs[Keys.THREAD_COUNT] ?: 4,
+            threadCount = (prefs[Keys.THREAD_COUNT] ?: recommendedCpuThreads()).coerceIn(1, maxSupportedCores),
+            flashAttentionEnabled = prefs[Keys.FLASH_ATTENTION_ENABLED] ?: true,
+            kvCacheQuantizedQ8 = prefs[Keys.KV_CACHE_Q8_ENABLED] ?: true,
             temperature = prefs[Keys.TEMPERATURE] ?: 0.4f,
             maxAgentSteps = prefs[Keys.MAX_AGENT_STEPS] ?: 6,
             autoInjectMemory = prefs[Keys.AUTO_INJECT_MEMORY] ?: true,
@@ -50,7 +69,15 @@ class SettingsPreferencesStore(private val context: Context) {
     }
 
     suspend fun updateThreadCount(value: Int) {
-        context.agentSettingsDataStore.edit { it[Keys.THREAD_COUNT] = value.coerceIn(1, 8) }
+        context.agentSettingsDataStore.edit { it[Keys.THREAD_COUNT] = value.coerceIn(1, maxSupportedCores) }
+    }
+
+    suspend fun updateFlashAttentionEnabled(enabled: Boolean) {
+        context.agentSettingsDataStore.edit { it[Keys.FLASH_ATTENTION_ENABLED] = enabled }
+    }
+
+    suspend fun updateKvCacheQuantizedQ8(enabled: Boolean) {
+        context.agentSettingsDataStore.edit { it[Keys.KV_CACHE_Q8_ENABLED] = enabled }
     }
 
     suspend fun updateTemperature(value: Float) {

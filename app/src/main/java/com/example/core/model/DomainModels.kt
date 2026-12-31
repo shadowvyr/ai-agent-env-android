@@ -58,11 +58,18 @@ data class EngineRuntimeState(
     val activeModelName: String? = null,
     val nativeAvailability: NativeEngineAvailability = NativeEngineAvailability.NATIVE_LIBRARY_MISSING,
     val nativeStatusMessage: String = "",
+    val supportsGpuOffload: Boolean = false,
+    val flashAttentionActive: Boolean = false,
+    val kvCacheQ8Active: Boolean = false,
     val activeContextTokens: Int = 4096,
     val activeThreads: Int = 4,
     val lastTokensPerSecond: Float = 0f,
+    val generatedTokensCount: Int = 0,
+    val processRamMb: Long = 0L,
     val availableRamMb: Long = 0L,
-    val totalRamMb: Long = 0L
+    val totalRamMb: Long = 0L,
+    val foregroundServiceActive: Boolean = false,
+    val lastRuntimeNotice: String? = null
 )
 
 enum class MessageRole {
@@ -72,10 +79,18 @@ enum class MessageRole {
     SYSTEM_NOTICE
 }
 
-enum class ChatMode {
-    DIRECT_CHAT,
-    AUTONOMOUS_AGENT
-}
+@Serializable
+data class WorkspaceAttachment(
+    val id: String,
+    val displayName: String,
+    val mimeType: String,
+    val isImage: Boolean,
+    val workspaceRelativePath: String,
+    val previewText: String = "",
+    val widthPx: Int = 0,
+    val heightPx: Int = 0,
+    val sizeBytes: Long = 0L
+)
 
 enum class MemoryCategory(val arabicLabel: String) {
     FACT("حقيقة"),
@@ -104,7 +119,10 @@ enum class ToolKind(val toolId: String, val arabicName: String) {
     SHELL_EXEC("shell_exec", "أمر طرفية مقيد"),
     PYTHON_EXEC("python_exec", "تشغيل كود بايثون"),
     MEMORY_SAVE("memory_save", "حفظ في الذاكرة"),
-    MEMORY_SEARCH("memory_search", "بحث في الذاكرة")
+    MEMORY_SEARCH("memory_search", "بحث في الذاكرة"),
+    PROJECT_SEARCH("project_search", "بحث داخل المشروع"),
+    TEST_RUN("test_run", "تشغيل الاختبارات"),
+    PROJECT_MANAGE("project_manage", "إدارة المشاريع")
 }
 
 enum class PermissionDecision(val arabicLabel: String) {
@@ -141,12 +159,57 @@ enum class AgentRunStatus(val arabicLabel: String) {
     CANCELLED("تم الإلغاء")
 }
 
+enum class AgentStage(val arabicLabel: String) {
+    ANALYZING("تحليل الطلب"),
+    PLANNING("التخطيط وتقسيم المهام"),
+    SELECTING_TOOL("اختيار الأداة المناسبة"),
+    EXECUTING_TOOL("تنفيذ الأداة"),
+    OBSERVING("قراءة النتيجة"),
+    RECOVERING("اكتشاف الخطأ وإعادة المحاولة"),
+    VERIFYING("التحقق من اكتمال المهمة"),
+    FINALIZING("إعداد التقرير النهائي")
+}
+
+enum class PlanStepStatus(val arabicLabel: String) {
+    PENDING("قيد الانتظار"),
+    IN_PROGRESS("قيد التنفيذ"),
+    COMPLETED("مكتمل"),
+    FAILED("فشل")
+}
+
+@Serializable
+data class AgentPlanStep(
+    val index: Int,
+    val title: String,
+    val expectedTool: String? = null,
+    val status: PlanStepStatus = PlanStepStatus.PENDING,
+    val note: String = ""
+)
+
+data class AgentLiveTelemetry(
+    val runId: String? = null,
+    val taskGoal: String = "",
+    val currentStage: AgentStage = AgentStage.ANALYZING,
+    val planSteps: List<AgentPlanStep> = emptyList(),
+    val activeToolName: String? = null,
+    val activeToolArgs: String? = null,
+    val lastToolResult: String? = null,
+    val lastError: String? = null,
+    val retryCount: Int = 0,
+    val completedStepsCount: Int = 0,
+    val totalStepsCount: Int = 0,
+    val progressFraction: Float = 0f,
+    val verifiedCompleted: Boolean = false
+)
+
 data class AgentStep(
     val stepIndex: Int,
     val phaseLabel: String,
     val thought: String,
+    val stage: AgentStage = AgentStage.EXECUTING_TOOL,
     val toolId: String? = null,
     val toolArgs: String? = null,
     val observation: String? = null,
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val retryAttempt: Int = 0
 )

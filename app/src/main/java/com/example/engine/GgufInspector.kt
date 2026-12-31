@@ -324,7 +324,11 @@ object GgufInspector {
         return TensorTableValidation()
     }
 
-    fun estimateMemoryForModel(model: ModelEntity, effectiveContextTokens: Int): Long {
+    fun estimateMemoryForModel(
+        model: ModelEntity,
+        effectiveContextTokens: Int,
+        kvQuantizedQ8: Boolean = true
+    ): Long {
         val clampedCtx = effectiveContextTokens.coerceIn(512, MAX_RUNTIME_CONTEXT_TOKENS)
             .let { if (model.contextLength in 512..MAX_RUNTIME_CONTEXT_TOKENS) minOf(it, model.contextLength.coerceAtLeast(DEFAULT_EFFECTIVE_CONTEXT_TOKENS)) else it }
         return estimateMemoryMb(
@@ -332,7 +336,8 @@ object GgufInspector {
             architecture = model.architecture,
             effectiveContextTokens = clampedCtx,
             blockCount = model.blockCount,
-            embeddingLength = model.embeddingLength
+            embeddingLength = model.embeddingLength,
+            kvQuantizedQ8 = kvQuantizedQ8
         )
     }
 
@@ -346,11 +351,13 @@ object GgufInspector {
         headCountKv: Int = 0,
         keyLength: Int = 0,
         fullAttentionInterval: Int = 0,
-        ssmInnerSize: Int = 0
+        ssmInnerSize: Int = 0,
+        kvQuantizedQ8: Boolean = true
     ): Long {
         val weightsMb = ceil(fileSizeBytes.toDouble() / (1024.0 * 1024.0)).toLong().coerceAtLeast(1L)
         val ctx = effectiveContextTokens.coerceIn(512, MAX_RUNTIME_CONTEXT_TOKENS)
         val isHybridDeltaNet = architecture in setOf("qwen35", "qwen35moe", "qwen3next", "granitehybrid", "falcon-h1", "jamba")
+        val kvBytesPerElem = if (kvQuantizedQ8) 1.08 else 2.0
 
         val kvAndStateMb: Long = if (blockCount > 0 && embeddingLength > 0) {
             val inferredKvDim = when {
@@ -363,22 +370,22 @@ object GgufInspector {
                 val interval = if (fullAttentionInterval > 0) fullAttentionInterval else 4
                 val fullAttnLayers = (blockCount / interval).coerceAtLeast(1)
                 val linearLayers = (blockCount - fullAttnLayers).coerceAtLeast(0)
-                // F16 K + V cache on full-attention layers only
-                val kvBytes = 2L * fullAttnLayers.toLong() * inferredKvDim * ctx.toLong() * 2L
+                // KV cache on full-attention layers only (Q8_0 ~1.08 B/elem vs F16 2 B/elem)
+                val kvBytes = (2.0 * fullAttnLayers.toDouble() * inferredKvDim.toDouble() * ctx.toDouble() * kvBytesPerElem)
                 // Fixed recurrent conv + DeltaNet state (independent of context length)
                 val innerDim = if (ssmInnerSize > 0) ssmInnerSize.toLong() else embeddingLength.toLong()
                 val recurrentMb = ((linearLayers.toLong() * innerDim) / 2048L).coerceIn(24L, 128L)
-                ceil(kvBytes.toDouble() / (1024.0 * 1024.0)).toLong() + recurrentMb
+                ceil(kvBytes / (1024.0 * 1024.0)).toLong() + recurrentMb
             } else {
-                val kvBytes = 2L * blockCount.toLong() * inferredKvDim * ctx.toLong() * 2L
-                ceil(kvBytes.toDouble() / (1024.0 * 1024.0)).toLong().coerceAtLeast(16L)
+                val kvBytes = (2.0 * blockCount.toDouble() * inferredKvDim.toDouble() * ctx.toDouble() * kvBytesPerElem)
+                ceil(kvBytes / (1024.0 * 1024.0)).toLong().coerceAtLeast(12L)
             }
         } else {
-            // Conservative fallback scaled strictly to actual runtime context (not 131072)
-            ((ctx.toLong() * 96L) / 2048L).coerceAtLeast(24L)
+            val baseMb = ((ctx.toDouble() * (if (kvQuantizedQ8) 56.0 else 96.0)) / 2048.0).toLong()
+            baseMb.coerceAtLeast(16L)
         }
 
-        val computeOverheadMb = 160L + ((embeddingLength / 2048L) * 40L).coerceIn(0L, 120L)
+        val computeOverheadMb = 128L + ((embeddingLength / 2048L) * 32L).coerceIn(0L, 96L)
         return weightsMb + kvAndStateMb + computeOverheadMb
     }
 

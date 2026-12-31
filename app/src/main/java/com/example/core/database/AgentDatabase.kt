@@ -6,6 +6,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.core.model.AgentRunStatus
 import com.example.core.model.CompatibilityStatus
 import com.example.core.model.MemoryCategory
@@ -51,7 +53,7 @@ class AgentDatabaseConverters {
         ToolAuditLogEntity::class,
         ToolPermissionPolicyEntity::class
     ],
-    version = 1,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(AgentDatabaseConverters::class)
@@ -63,12 +65,33 @@ abstract class AgentDatabase : RoomDatabase() {
     abstract fun policyDao(): PolicyDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE conversation_sessions ADD COLUMN contextSummary TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE conversation_sessions ADD COLUMN activeProject TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN planStepsJson TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN progressPercent INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN retryCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN lastError TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN attachmentsJson TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN producedFilesJson TEXT NOT NULL DEFAULT '[]'")
+            }
+        }
+
         fun build(context: Context): AgentDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 AgentDatabase::class.java,
                 "ai_agent_environment.db"
-            ).fallbackToDestructiveMigration(dropAllTables = true).build()
+            )
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .fallbackToDestructiveMigration(dropAllTables = true)
+                .build()
         }
     }
 }

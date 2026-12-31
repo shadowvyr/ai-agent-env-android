@@ -1,16 +1,24 @@
 package com.example.engine
 
+import android.content.Context
 import com.example.core.model.NativeEngineAvailability
 
 interface TokenStreamCallback {
     fun onToken(token: String)
+    fun onProgress(tokensGenerated: Int, tokensPerSecond: Float, processRssMb: Long)
     fun onCompleted(tokensGenerated: Int, tokensPerSecond: Float)
     fun onError(errorMessage: String)
 }
 
 object LlamaJniBridge {
     val availability: NativeEngineAvailability
-    val statusDescription: String
+    @Volatile
+    var statusDescription: String = ""
+        private set
+
+    @Volatile
+    var supportsGpuOffload: Boolean = false
+        private set
 
     init {
         var loaded = false
@@ -18,12 +26,7 @@ object LlamaJniBridge {
         try {
             System.loadLibrary("llama_android")
             loaded = true
-            val backendInfo = runCatching { nativeBackendInfo() }.getOrDefault("").trim()
-            detail = if (backendInfo.isNotEmpty()) {
-                "محرك llama.cpp الأصيل جاهز (arm64-v8a): $backendInfo"
-            } else {
-                "مكتبة المحرك الأصيل libllama_android.so محمّلة وجاهزة لـ arm64-v8a."
-            }
+            detail = "مكتبة المحرك الأصيل libllama_android.so محمّلة (بانتظار تهيئة حزم المعالج)."
         } catch (err: UnsatisfiedLinkError) {
             detail = "تعذر تحميل libllama_android.so على هذه المعمارية (${err.message ?: "UnsatisfiedLinkError"})."
         }
@@ -35,10 +38,37 @@ object LlamaJniBridge {
         statusDescription = detail
     }
 
+    fun initializeForApp(context: Context) {
+        if (availability != NativeEngineAvailability.AVAILABLE) return
+        val nativeDir = context.applicationInfo?.nativeLibraryDir.orEmpty()
+        runCatching {
+            nativeInitBackends(nativeDir)
+            supportsGpuOffload = nativeSupportsGpuOffload()
+            val backendInfo = nativeBackendInfo().trim()
+            if (backendInfo.isNotEmpty()) {
+                statusDescription = "محرك llama.cpp جاهز: $backendInfo"
+            }
+        }
+    }
+
     fun isArchitectureSupportedInNative(architecture: String): Boolean? {
         if (availability != NativeEngineAvailability.AVAILABLE) return null
         return runCatching { nativeIsArchitectureSupported(architecture) }.getOrNull()
     }
+
+    fun queryProcessRssMb(): Long {
+        if (availability != NativeEngineAvailability.AVAILABLE) return 0L
+        return runCatching { nativeGetProcessRssMb() }.getOrDefault(0L)
+    }
+
+    @JvmStatic
+    external fun nativeInitBackends(nativeLibDir: String)
+
+    @JvmStatic
+    external fun nativeSupportsGpuOffload(): Boolean
+
+    @JvmStatic
+    external fun nativeGetProcessRssMb(): Long
 
     @JvmStatic
     external fun nativeBackendInfo(): String
@@ -57,11 +87,19 @@ object LlamaJniBridge {
         modelPath: String,
         contextTokens: Int,
         threadCount: Int,
-        useMmap: Boolean
+        useMmap: Boolean,
+        flashAttention: Boolean,
+        kvCacheQ8: Boolean
     ): Long
 
     @JvmStatic
     external fun nativeGetContextLength(handle: Long): Int
+
+    @JvmStatic
+    external fun nativeIsFlashAttentionActive(handle: Long): Boolean
+
+    @JvmStatic
+    external fun nativeIsKvCacheQuantized(handle: Long): Boolean
 
     @JvmStatic
     external fun nativeGetModelMemoryFootprintMb(handle: Long): Long

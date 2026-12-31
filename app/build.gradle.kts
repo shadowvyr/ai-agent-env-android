@@ -33,10 +33,14 @@ android {
         arguments(
           "-DANDROID_PLATFORM=android-28",
           "-DANDROID_STL=c++_shared",
+          "-DBUILD_SHARED_LIBS=ON",
+          "-DGGML_BACKEND_DL=ON",
+          "-DGGML_CPU_ALL_VARIANTS=ON",
           "-DGGML_NATIVE=OFF",
           "-DGGML_OPENMP=OFF",
           "-DGGML_LLAMAFILE=OFF",
           "-DGGML_CPU_KLEIDIAI=OFF",
+          "-DGGML_VULKAN=OFF",
           "-DLLAMA_OPENSSL=OFF"
         )
         cppFlags("-O3", "-fexceptions")
@@ -96,6 +100,11 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
   }
 }
 

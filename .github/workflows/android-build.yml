@@ -109,6 +109,9 @@ jobs:
 
           for lib in \
             "lib/arm64-v8a/libllama_android.so" \
+            "lib/arm64-v8a/libllama.so" \
+            "lib/arm64-v8a/libggml.so" \
+            "lib/arm64-v8a/libggml-base.so" \
             "lib/arm64-v8a/libc++_shared.so" \
             "lib/arm64-v8a/libpython3.11.so" \
             "lib/arm64-v8a/libchaquopy_java.so"; do
@@ -117,6 +120,11 @@ jobs:
               exit 1
             fi
           done
+
+          if ! unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libggml-cpu"; then
+            echo "::error::Missing dynamic ARM64 CPU variant libraries (libggml-cpu-*.so) in APK"
+            exit 1
+          fi
 
       - name: Run Debug Unit & Robolectric Tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace --console=plain

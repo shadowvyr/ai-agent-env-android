@@ -41,7 +41,7 @@ class RestrictedShellTool(
                 "help" -> "الأوامر المتاحة داخل مساحة العمل المعزولة:\n" +
                     "pwd, ls [dir], cat <file>, head [-n N] <file>, tail [-n N] <file>, wc <file>, " +
                     "grep <pattern> <file>, mkdir <dir>, touch <file>, cp <src> <dst>, mv <src> <dst>, rm <path>, stat <path>, echo <text>"
-                "pwd" -> "/workspace"
+                "pwd" -> if (fileTool.activeProjectName.isBlank()) "/workspace" else "/workspace/${fileTool.activeProjectName}"
                 "echo" -> args.joinToString(" ")
                 "ls" -> {
                     val targetRel = args.firstOrNull { !it.startsWith("-") }.orEmpty()

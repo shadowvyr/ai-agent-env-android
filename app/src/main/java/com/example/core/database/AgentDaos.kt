@@ -38,8 +38,23 @@ interface ChatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSession(session: ConversationSessionEntity)
 
-    @Query("UPDATE conversation_sessions SET updatedAt = :timestamp, modelId = :modelId, isAgentMode = :isAgentMode WHERE id = :sessionId")
-    suspend fun updateSessionMeta(sessionId: String, modelId: String?, isAgentMode: Boolean, timestamp: Long = System.currentTimeMillis())
+    @Query("UPDATE conversation_sessions SET updatedAt = :timestamp WHERE id = :sessionId")
+    suspend fun touchSessionTimestamp(sessionId: String, timestamp: Long = System.currentTimeMillis())
+
+    @Query("UPDATE conversation_sessions SET title = :title, updatedAt = :timestamp WHERE id = :sessionId")
+    suspend fun renameSession(sessionId: String, title: String, timestamp: Long = System.currentTimeMillis())
+
+    @Query("UPDATE conversation_sessions SET isAgentMode = :isAgentMode, updatedAt = :timestamp WHERE id = :sessionId")
+    suspend fun updateSessionMode(sessionId: String, isAgentMode: Boolean, timestamp: Long = System.currentTimeMillis())
+
+    @Query("UPDATE conversation_sessions SET modelId = :modelId, updatedAt = :timestamp WHERE id = :sessionId")
+    suspend fun updateSessionModel(sessionId: String, modelId: String?, timestamp: Long = System.currentTimeMillis())
+
+    @Query("UPDATE conversation_sessions SET contextSummary = :contextSummary, updatedAt = :timestamp WHERE id = :sessionId")
+    suspend fun updateSessionContext(sessionId: String, contextSummary: String, timestamp: Long = System.currentTimeMillis())
+
+    @Query("UPDATE conversation_sessions SET activeProject = :activeProject, updatedAt = :timestamp WHERE id = :sessionId")
+    suspend fun updateSessionProject(sessionId: String, activeProject: String, timestamp: Long = System.currentTimeMillis())
 
     @Query("DELETE FROM conversation_sessions WHERE id = :sessionId")
     suspend fun deleteSession(sessionId: String)
@@ -83,12 +98,21 @@ interface AuditDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertTaskRun(run: AgentTaskRunEntity)
 
-    @Query("UPDATE agent_task_runs SET status = :status, stepsSummary = :stepsSummary, finalOutput = :finalOutput, completedAt = :completedAt WHERE id = :id")
+    @Query(
+        "UPDATE agent_task_runs SET status = :status, stepsSummary = :stepsSummary, " +
+            "finalOutput = :finalOutput, planStepsJson = :planStepsJson, " +
+            "progressPercent = :progressPercent, retryCount = :retryCount, " +
+            "lastError = :lastError, completedAt = :completedAt WHERE id = :id"
+    )
     suspend fun updateTaskRun(
         id: String,
         status: AgentRunStatus,
         stepsSummary: String,
         finalOutput: String,
+        planStepsJson: String,
+        progressPercent: Int,
+        retryCount: Int,
+        lastError: String,
         completedAt: Long?
     )
 

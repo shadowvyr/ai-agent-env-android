@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.agent.AgentExecutionEvent
+import com.example.agent.AgentOrchestrator
 import com.example.core.database.AgentMemoryEntity
 import com.example.core.database.AgentRepository
 import com.example.core.database.AgentTaskRunEntity
@@ -14,8 +15,8 @@ import com.example.core.database.EngineSettings
 import com.example.core.database.ModelEntity
 import com.example.core.database.ToolAuditLogEntity
 import com.example.core.database.ToolPermissionPolicyEntity
+import com.example.core.model.AgentLiveTelemetry
 import com.example.core.model.AgentStep
-import com.example.core.model.ChatMode
 import com.example.core.model.CompatibilityStatus
 import com.example.core.model.EngineRuntimeState
 import com.example.core.model.MemoryCategory
@@ -25,14 +26,17 @@ import com.example.core.model.PendingPermissionRequest
 import com.example.core.model.PermissionDecision
 import com.example.core.model.ToolKind
 import com.example.core.model.ToolPermissionMode
+import com.example.core.model.WorkspaceAttachment
 import com.example.di.AppContainer
-import com.example.engine.EngineStreamEvent
 import com.example.engine.GgufInspector
 import com.example.engine.ImportResult
-import com.example.engine.PromptMessage
+import com.example.tools.ProjectSearchHit
+import com.example.tools.ProjectSummary
 import com.example.tools.WorkspaceFileItem
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -40,15 +44,15 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.File
 
 data class ImportProgressUi(
     val isImporting: Boolean = false,
@@ -56,15 +60,36 @@ data class ImportProgressUi(
     val statusText: String = ""
 )
 
+data class PreviewedFileState(
+    val relativePath: String,
+    val content: String,
+    val isImage: Boolean = false,
+    val sizeBytes: Long = 0L,
+    val isPython: Boolean = false,
+    val executionOutput: String? = null,
+    val isRunning: Boolean = false
+)
+
 data class SandboxUiState(
-    val pythonCode: String = "import os, platform\nprint('Python runtime ready in:', os.getcwd())\nfiles = os.listdir('.')\nprint('Workspace files:', files)\n",
+    val activeProject: String = "",
+    val projects: List<ProjectSummary> = emptyList(),
+    val pythonCode: String = "import os\nprint('Python 3.11 in:', os.getcwd())\nprint('Files:', os.listdir('.'))\n",
     val pythonOutput: String = "",
     val pythonRunning: Boolean = false,
+    val testPattern: String = "test*.py",
+    val testTargetPath: String = "",
+    val testOutput: String = "",
+    val testRunning: Boolean = false,
+    val testLastPassed: Boolean? = null,
     val shellInput: String = "",
     val shellHistory: List<String> = listOf("مرحبًا بك في الطرفية المقيدة (/workspace). اكتب help لعرض الأوامر المتاحة."),
     val workspaceFiles: List<WorkspaceFileItem> = emptyList(),
     val selectedFileName: String? = null,
-    val selectedFileContent: String = ""
+    val selectedFileContent: String = "",
+    val editorDirty: Boolean = false,
+    val searchQuery: String = "",
+    val searchHits: List<ProjectSearchHit> = emptyList(),
+    val isSearching: Boolean = false
 )
 
 class AgentEnvironmentViewModel(
@@ -76,7 +101,9 @@ class AgentEnvironmentViewModel(
     private val gatekeeper = container.gatekeeper
     private val engineManager = container.engineManager
     private val toolManager = container.toolManager
-    private val orchestrator = container.agentOrchestrator
+    private val attachmentIntake = container.attachmentIntakeManager
+    private val orchestrator: AgentOrchestrator = container.agentOrchestrator
+    private val jsonSerializer = Json { ignoreUnknownKeys = true }
 
     val models: StateFlow<List<ModelEntity>> = repository.models
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -105,13 +132,14 @@ class AgentEnvironmentViewModel(
     private val _activeSessionId = MutableStateFlow(AgentRepository.DEFAULT_SESSION_ID)
     val activeSessionId: StateFlow<String> = _activeSessionId.asStateFlow()
 
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val activeSession: StateFlow<ConversationSessionEntity?> = combine(sessions, _activeSessionId) { list, id ->
+        list.firstOrNull { it.id == id }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     val messages: StateFlow<List<ChatMessageEntity>> = _activeSessionId
         .flatMapLatest { sid -> repository.observeMessages(sid) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    private val _chatMode = MutableStateFlow(ChatMode.AUTONOMOUS_AGENT)
-    val chatMode: StateFlow<ChatMode> = _chatMode.asStateFlow()
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
@@ -119,8 +147,23 @@ class AgentEnvironmentViewModel(
     private val _streamingDraft = MutableStateFlow("")
     val streamingDraft: StateFlow<String> = _streamingDraft.asStateFlow()
 
+    private val _isModelThinking = MutableStateFlow(false)
+    val isModelThinking: StateFlow<Boolean> = _isModelThinking.asStateFlow()
+
     private val _liveAgentSteps = MutableStateFlow<List<AgentStep>>(emptyList())
     val liveAgentSteps: StateFlow<List<AgentStep>> = _liveAgentSteps.asStateFlow()
+
+    private val _agentTelemetry = MutableStateFlow<AgentLiveTelemetry?>(null)
+    val agentTelemetry: StateFlow<AgentLiveTelemetry?> = _agentTelemetry.asStateFlow()
+
+    private val _lastProducedFiles = MutableStateFlow<List<String>>(emptyList())
+    val lastProducedFiles: StateFlow<List<String>> = _lastProducedFiles.asStateFlow()
+
+    private val _pendingAttachments = MutableStateFlow<List<WorkspaceAttachment>>(emptyList())
+    val pendingAttachments: StateFlow<List<WorkspaceAttachment>> = _pendingAttachments.asStateFlow()
+
+    private val _previewedFile = MutableStateFlow<PreviewedFileState?>(null)
+    val previewedFile: StateFlow<PreviewedFileState?> = _previewedFile.asStateFlow()
 
     private val _importState = MutableStateFlow(ImportProgressUi())
     val importState: StateFlow<ImportProgressUi> = _importState.asStateFlow()
@@ -131,7 +174,7 @@ class AgentEnvironmentViewModel(
     private val _sandboxState = MutableStateFlow(SandboxUiState())
     val sandboxState: StateFlow<SandboxUiState> = _sandboxState.asStateFlow()
 
-    private val _snackMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    private val _snackMessages = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackMessages: SharedFlow<String> = _snackMessages.asSharedFlow()
 
     private var activeGenerationJob: Job? = null
@@ -139,10 +182,28 @@ class AgentEnvironmentViewModel(
     init {
         viewModelScope.launch {
             repository.ensureDefaultPolicies()
-            val sid = repository.ensureDefaultSession(null)
+            val sid = repository.ensureDefaultSession(engineManager.activeModelEntity()?.id)
             _activeSessionId.value = sid
-            refreshWorkspaceFiles()
+            syncSessionPreferences(sid)
+            refreshWorkspaceAndProjects()
             reinspectLegacyModelsIfNeeded()
+        }
+        viewModelScope.launch {
+            engineManager.runtimeState.collect { st ->
+                val notice = st.lastRuntimeNotice
+                if (!notice.isNullOrBlank()) {
+                    _snackMessages.tryEmit(notice)
+                    engineManager.clearRuntimeNotice()
+                }
+            }
+        }
+    }
+
+    private suspend fun syncSessionPreferences(sessionId: String) {
+        val session = repository.getSession(sessionId) ?: return
+        if (session.activeProject != toolManager.fileTool.activeProjectName) {
+            toolManager.fileTool.selectProject(session.activeProject)
+            refreshWorkspaceAndProjects()
         }
     }
 
@@ -180,24 +241,53 @@ class AgentEnvironmentViewModel(
         }
     }
 
-    fun setChatMode(mode: ChatMode) {
-        _chatMode.value = mode
-    }
-
+    /**
+     * Switches active conversation WITHOUT unloading or reloading the GGUF model session.
+     */
     fun selectSession(sessionId: String) {
+        if (sessionId == _activeSessionId.value) return
         _activeSessionId.value = sessionId
+        _liveAgentSteps.value = emptyList()
+        _agentTelemetry.value = null
+        _lastProducedFiles.value = emptyList()
+        viewModelScope.launch {
+            syncSessionPreferences(sessionId)
+        }
     }
 
     fun createNewSession() {
         viewModelScope.launch {
             val count = sessions.value.size + 1
+            val currentProject = toolManager.fileTool.activeProjectName
             val id = repository.createNewSession(
-                title = "جلسة #$count",
+                title = "محادثة جديدة #$count",
                 modelId = runtimeState.value.activeModelId,
-                isAgentMode = _chatMode.value == ChatMode.AUTONOMOUS_AGENT
+                isAgentMode = true,
+                activeProject = currentProject
             )
             _activeSessionId.value = id
             _liveAgentSteps.value = emptyList()
+            _agentTelemetry.value = null
+            _lastProducedFiles.value = emptyList()
+        }
+    }
+
+    fun renameSession(sessionId: String, newTitle: String) {
+        viewModelScope.launch {
+            repository.renameSession(sessionId, newTitle)
+        }
+    }
+
+    fun deleteSession(sessionId: String) {
+        viewModelScope.launch {
+            repository.deleteSession(sessionId)
+            if (_activeSessionId.value == sessionId) {
+                val remaining = sessions.value.firstOrNull { it.id != sessionId }
+                val nextId = remaining?.id ?: repository.ensureDefaultSession(runtimeState.value.activeModelId)
+                _activeSessionId.value = nextId
+                syncSessionPreferences(nextId)
+            }
+            _snackMessages.tryEmit("تم حذف المحادثة.")
         }
     }
 
@@ -205,10 +295,14 @@ class AgentEnvironmentViewModel(
         viewModelScope.launch {
             repository.clearSessionMessages(_activeSessionId.value)
             _liveAgentSteps.value = emptyList()
+            _agentTelemetry.value = null
             _snackMessages.tryEmit("تم مسح سجل المحادثة الحالية.")
         }
     }
 
+    /**
+     * Imports a GGUF file, inspects compatibility, and automatically loads + activates it if compatible.
+     */
     fun importGgufModel(uri: Uri) {
         if (_importState.value.isImporting) return
         viewModelScope.launch {
@@ -229,11 +323,29 @@ class AgentEnvironmentViewModel(
                 is ImportResult.Success -> {
                     repository.upsertModel(result.model)
                     _importState.value = ImportProgressUi(false, 100, "")
-                    if (runtimeState.value.nativeAvailability == NativeEngineAvailability.AVAILABLE &&
-                        result.model.compatibilityStatus == CompatibilityStatus.PENDING_VERIFICATION
-                    ) {
-                        _snackMessages.tryEmit("تم نسخ ${result.model.displayName}؛ جاري اختبار التحميل وتوليد النص...")
-                        verifyModel(result.model)
+                    val isLoadCandidate =
+                        runtimeState.value.nativeAvailability == NativeEngineAvailability.AVAILABLE &&
+                            result.model.compatibilityStatus != CompatibilityStatus.INCOMPATIBLE_ARCHITECTURE &&
+                            result.model.compatibilityStatus != CompatibilityStatus.UNSUPPORTED_FORMAT &&
+                            result.model.compatibilityStatus != CompatibilityStatus.MISSING_FILE
+                    if (isLoadCandidate) {
+                        _snackMessages.tryEmit("تم استيراد ${result.model.displayName}؛ جاري التحقق والتحميل التلقائي...")
+                        _verifyingModelId.value = result.model.id
+                        val loadRes = engineManager.loadOrSwitchModel(
+                            model = result.model,
+                            contextTokens = currentSettings.contextTokens,
+                            threadCount = currentSettings.threadCount,
+                            flashAttention = currentSettings.flashAttentionEnabled,
+                            kvCacheQ8 = currentSettings.kvCacheQuantizedQ8
+                        )
+                        _verifyingModelId.value = null
+                        loadRes.onSuccess {
+                            settingsStore.updateLastActiveModelId(result.model.id)
+                            repository.updateSessionModel(_activeSessionId.value, result.model.id)
+                            _snackMessages.tryEmit("تم التحميل وتفعيل النموذج تلقائياً: ${result.model.displayName}")
+                        }.onFailure { err ->
+                            _snackMessages.tryEmit(err.message ?: "تعذر التحميل التلقائي للنموذج.")
+                        }
                     } else {
                         _snackMessages.tryEmit(result.model.compatibilityMessage)
                     }
@@ -254,7 +366,9 @@ class AgentEnvironmentViewModel(
             val result = engineManager.verifyModelCompatibility(
                 model = model,
                 contextTokens = currentSettings.contextTokens,
-                threadCount = currentSettings.threadCount
+                threadCount = currentSettings.threadCount,
+                flashAttention = currentSettings.flashAttentionEnabled,
+                kvCacheQ8 = currentSettings.kvCacheQuantizedQ8
             )
             _verifyingModelId.value = null
             result.onSuccess { verified ->
@@ -271,10 +385,13 @@ class AgentEnvironmentViewModel(
             val result = engineManager.loadOrSwitchModel(
                 model = model,
                 contextTokens = currentSettings.contextTokens,
-                threadCount = currentSettings.threadCount
+                threadCount = currentSettings.threadCount,
+                flashAttention = currentSettings.flashAttentionEnabled,
+                kvCacheQ8 = currentSettings.kvCacheQuantizedQ8
             )
             result.onSuccess {
                 settingsStore.updateLastActiveModelId(model.id)
+                repository.updateSessionModel(_activeSessionId.value, model.id)
                 _snackMessages.tryEmit("تم تشغيل النموذج والتحقق منه: ${model.displayName}")
             }.onFailure { err ->
                 _snackMessages.tryEmit(err.message ?: "تعذر تشغيل النموذج.")
@@ -284,8 +401,7 @@ class AgentEnvironmentViewModel(
 
     fun unloadCurrentModel() {
         viewModelScope.launch {
-            engineManager.unloadCurrentModel()
-            _snackMessages.tryEmit("تم إيقاف النموذج وتحرير الذاكرة.")
+            engineManager.unloadCurrentModel("تم إيقاف النموذج وتحرير الذاكرة.")
         }
     }
 
@@ -303,87 +419,173 @@ class AgentEnvironmentViewModel(
         engineManager.refreshDeviceMemory()
     }
 
+    fun attachUri(uri: Uri, forceImage: Boolean) {
+        viewModelScope.launch {
+            attachmentIntake.ingestUri(uri, forceImage = forceImage)
+                .onSuccess { attachment ->
+                    _pendingAttachments.update { it + attachment }
+                    refreshWorkspaceAndProjects()
+                }
+                .onFailure { err ->
+                    _snackMessages.tryEmit(err.message ?: "تعذر إرفاق الملف.")
+                }
+        }
+    }
+
+    fun removePendingAttachment(attachmentId: String) {
+        _pendingAttachments.update { list -> list.filterNot { it.id == attachmentId } }
+    }
+
+    fun resolveWorkspaceFile(relativePath: String): File {
+        return toolManager.fileTool.resolveSafePath(relativePath)
+    }
+
+    fun openFilePreview(relativePath: String) {
+        viewModelScope.launch {
+            runCatching {
+                val file = toolManager.fileTool.resolveSafePath(relativePath)
+                if (!file.exists() || !file.isFile) {
+                    throw IllegalArgumentException("الملف غير موجود: $relativePath")
+                }
+                val ext = file.extension.lowercase()
+                val isImage = ext in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+                val content = if (isImage) "" else toolManager.fileTool.readFile(relativePath)
+                PreviewedFileState(
+                    relativePath = relativePath,
+                    content = content,
+                    isImage = isImage,
+                    sizeBytes = file.length(),
+                    isPython = ext == "py"
+                )
+            }.onSuccess { state ->
+                _previewedFile.value = state
+            }.onFailure { err ->
+                _snackMessages.tryEmit(err.message ?: "تعذر فتح الملف للمعاينة.")
+            }
+        }
+    }
+
+    fun updatePreviewedFileContent(newContent: String) {
+        _previewedFile.update { it?.copy(content = newContent) }
+    }
+
+    fun savePreviewedFile() {
+        val current = _previewedFile.value ?: return
+        if (current.isImage) return
+        viewModelScope.launch {
+            val res = toolManager.executeTool(
+                toolKind = ToolKind.FILE_WRITE,
+                args = buildJsonObject {
+                    put("path", current.relativePath)
+                    put("content", current.content)
+                },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = true
+            )
+            _snackMessages.tryEmit(if (res.success) res.output else res.errorMessage.orEmpty())
+            refreshWorkspaceAndProjects()
+        }
+    }
+
+    fun runPreviewedPythonFile() {
+        val current = _previewedFile.value ?: return
+        if (!current.isPython || current.isRunning) return
+        viewModelScope.launch {
+            _previewedFile.update { it?.copy(isRunning = true, executionOutput = "جاري تشغيل ${current.relativePath}...") }
+            toolManager.executeTool(
+                toolKind = ToolKind.FILE_WRITE,
+                args = buildJsonObject {
+                    put("path", current.relativePath)
+                    put("content", current.content)
+                },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = true
+            )
+            val result = toolManager.executeTool(
+                toolKind = ToolKind.PYTHON_EXEC,
+                args = buildJsonObject { put("code", current.content) },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = true
+            )
+            val out = if (result.success) result.output else (result.errorMessage ?: "فشل التشغيل")
+            _previewedFile.update { it?.copy(isRunning = false, executionOutput = out) }
+            refreshWorkspaceAndProjects()
+        }
+    }
+
+    fun closeFilePreview() {
+        _previewedFile.value = null
+    }
+
     fun sendPrompt(rawText: String) {
-        val text = rawText.trim()
+        val attachmentsToSend = _pendingAttachments.value
+        val text = rawText.trim().ifEmpty {
+            if (attachmentsToSend.isNotEmpty()) "حلّل المرفقات المرسلة ونفّذ المطلوب." else ""
+        }
         if (text.isEmpty() || _isBusy.value) return
+
+        _pendingAttachments.value = emptyList()
 
         activeGenerationJob = viewModelScope.launch {
             val sessionId = _activeSessionId.value
-            repository.appendMessage(sessionId, MessageRole.USER, text)
+            val serializedAttachments = runCatching {
+                jsonSerializer.encodeToString(attachmentsToSend)
+            }.getOrDefault("[]")
+
+            repository.appendMessage(
+                sessionId = sessionId,
+                role = MessageRole.USER,
+                content = text,
+                attachmentsJson = serializedAttachments
+            )
             _isBusy.value = true
             _streamingDraft.value = ""
+            _isModelThinking.value = false
             _liveAgentSteps.value = emptyList()
+            _agentTelemetry.value = null
+            _lastProducedFiles.value = emptyList()
 
             val currentSettings = settings.value
 
             try {
-                if (_chatMode.value == ChatMode.DIRECT_CHAT) {
-                    val memories = if (currentSettings.autoInjectMemory) {
-                        repository.searchRelevantMemories(text, limit = 4)
-                    } else emptyList()
-                    val sysPrompt = orchestrator.buildSystemPrompt(memories, agentMode = false)
-                    val history = repository.getRecentMessages(sessionId, limit = 10)
-                        .filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
-                        .map {
-                            PromptMessage(
-                                role = if (it.role == MessageRole.USER) "user" else "assistant",
-                                content = it.content
-                            )
+                orchestrator.runAutonomousTask(
+                    sessionId = sessionId,
+                    goal = text,
+                    maxSteps = currentSettings.maxAgentSteps,
+                    temperature = currentSettings.temperature,
+                    autoInjectMemory = currentSettings.autoInjectMemory,
+                    attachments = attachmentsToSend
+                ).collect { ev ->
+                    when (ev) {
+                        is AgentExecutionEvent.RunStarted -> Unit
+                        is AgentExecutionEvent.TelemetryUpdated -> _agentTelemetry.value = ev.telemetry
+                        is AgentExecutionEvent.ThinkingState -> _isModelThinking.value = ev.isThinking
+                        is AgentExecutionEvent.TokenDelta -> _streamingDraft.update { it + ev.text }
+                        is AgentExecutionEvent.StepUpdated -> {
+                            _streamingDraft.value = ""
+                            _isModelThinking.value = false
+                            _liveAgentSteps.update { it + ev.step }
+                            refreshWorkspaceAndProjects()
                         }
-
-                    var finishedTps = 0f
-                    var failedReason: String? = null
-                    engineManager.streamCompletion(
-                        systemPrompt = sysPrompt,
-                        messages = history,
-                        temperature = currentSettings.temperature
-                    ).collect { ev ->
-                        when (ev) {
-                            is EngineStreamEvent.Token -> _streamingDraft.update { it + ev.text }
-                            is EngineStreamEvent.Finished -> finishedTps = ev.tokensPerSecond
-                            is EngineStreamEvent.Failed -> failedReason = ev.reason
+                        is AgentExecutionEvent.Completed -> {
+                            _streamingDraft.value = ""
+                            _isModelThinking.value = false
+                            _agentTelemetry.value = ev.telemetry
+                            _lastProducedFiles.value = ev.producedFiles
                         }
-                    }
-
-                    val finalAnswer = _streamingDraft.value.trim()
-                    if (failedReason != null) {
-                        repository.appendMessage(sessionId, MessageRole.SYSTEM_NOTICE, failedReason.orEmpty())
-                    } else if (finalAnswer.isNotEmpty()) {
-                        repository.appendMessage(
-                            sessionId = sessionId,
-                            role = MessageRole.ASSISTANT,
-                            content = finalAnswer,
-                            tokensPerSecond = finishedTps
-                        )
-                    }
-                } else {
-                    orchestrator.runAutonomousTask(
-                        sessionId = sessionId,
-                        goal = text,
-                        maxSteps = currentSettings.maxAgentSteps,
-                        temperature = currentSettings.temperature,
-                        autoInjectMemory = currentSettings.autoInjectMemory
-                    ).collect { ev ->
-                        when (ev) {
-                            is AgentExecutionEvent.RunStarted -> Unit
-                            is AgentExecutionEvent.TokenDelta -> _streamingDraft.update { it + ev.text }
-                            is AgentExecutionEvent.StepUpdated -> {
-                                _streamingDraft.value = ""
-                                _liveAgentSteps.update { it + ev.step }
-                                refreshWorkspaceFiles()
-                            }
-                            is AgentExecutionEvent.Completed -> _streamingDraft.value = ""
-                            is AgentExecutionEvent.Failed -> {
-                                _streamingDraft.value = ""
-                                repository.appendMessage(sessionId, MessageRole.SYSTEM_NOTICE, ev.reason)
-                            }
+                        is AgentExecutionEvent.Failed -> {
+                            _streamingDraft.value = ""
+                            _isModelThinking.value = false
+                            _agentTelemetry.value = ev.telemetry
+                            repository.appendMessage(sessionId, MessageRole.SYSTEM_NOTICE, ev.reason)
                         }
                     }
                 }
             } finally {
                 _streamingDraft.value = ""
+                _isModelThinking.value = false
                 _isBusy.value = false
-                refreshWorkspaceFiles()
+                refreshWorkspaceAndProjects()
             }
         }
     }
@@ -392,6 +594,7 @@ class AgentEnvironmentViewModel(
         engineManager.abortActiveGeneration()
         activeGenerationJob?.cancel()
         _isBusy.value = false
+        _isModelThinking.value = false
         _streamingDraft.value = ""
     }
 
@@ -404,7 +607,184 @@ class AgentEnvironmentViewModel(
         _snackMessages.tryEmit("تمت إعادة تعيين أذونات الجلسة المؤقتة.")
     }
 
-    // --- Sandbox Tools (User-callable directly) ---
+    // --- Projects & Code Editor & Real Sandbox Tools ---
+    fun refreshWorkspaceAndProjects() {
+        viewModelScope.launch {
+            val projects = toolManager.fileTool.listProjects()
+            val files = toolManager.fileTool.listFiles()
+            _sandboxState.update {
+                it.copy(
+                    activeProject = toolManager.fileTool.activeProjectName,
+                    projects = projects,
+                    workspaceFiles = files
+                )
+            }
+        }
+    }
+
+    fun createProject(name: String) {
+        val cleaned = name.trim()
+        if (cleaned.isBlank()) return
+        viewModelScope.launch {
+            val res = toolManager.executeTool(
+                toolKind = ToolKind.PROJECT_MANAGE,
+                args = buildJsonObject {
+                    put("action", "create")
+                    put("name", cleaned)
+                },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = true
+            )
+            if (res.success) {
+                repository.updateSessionProject(_activeSessionId.value, toolManager.fileTool.activeProjectName)
+                _sandboxState.update { it.copy(selectedFileName = null, selectedFileContent = "", editorDirty = false) }
+                _snackMessages.tryEmit(res.output)
+            } else {
+                _snackMessages.tryEmit(res.errorMessage.orEmpty())
+            }
+            refreshWorkspaceAndProjects()
+        }
+    }
+
+    fun selectProject(name: String) {
+        viewModelScope.launch {
+            val msg = toolManager.fileTool.selectProject(name)
+            repository.updateSessionProject(_activeSessionId.value, toolManager.fileTool.activeProjectName)
+            _sandboxState.update { it.copy(selectedFileName = null, selectedFileContent = "", editorDirty = false) }
+            refreshWorkspaceAndProjects()
+            _snackMessages.tryEmit(msg)
+        }
+    }
+
+    fun deleteProject(name: String) {
+        viewModelScope.launch {
+            val res = toolManager.executeTool(
+                toolKind = ToolKind.PROJECT_MANAGE,
+                args = buildJsonObject {
+                    put("action", "delete")
+                    put("name", name)
+                },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = false
+            )
+            if (res.success) {
+                repository.updateSessionProject(_activeSessionId.value, toolManager.fileTool.activeProjectName)
+                _sandboxState.update { it.copy(selectedFileName = null, selectedFileContent = "", editorDirty = false) }
+                _snackMessages.tryEmit(res.output)
+            } else {
+                _snackMessages.tryEmit(res.errorMessage.orEmpty())
+            }
+            refreshWorkspaceAndProjects()
+        }
+    }
+
+    fun createWorkspaceFolder(relativePath: String) {
+        val cleaned = relativePath.trim()
+        if (cleaned.isBlank()) return
+        viewModelScope.launch {
+            val res = toolManager.executeTool(
+                toolKind = ToolKind.FILE_WRITE,
+                args = buildJsonObject {
+                    put("path", cleaned)
+                    put("is_dir", true)
+                },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = true
+            )
+            _snackMessages.tryEmit(if (res.success) res.output else res.errorMessage.orEmpty())
+            refreshWorkspaceAndProjects()
+        }
+    }
+
+    fun openWorkspaceFile(relativePath: String) {
+        viewModelScope.launch {
+            runCatching { toolManager.fileTool.readFile(relativePath) }
+                .onSuccess { content ->
+                    _sandboxState.update {
+                        it.copy(
+                            selectedFileName = relativePath,
+                            selectedFileContent = content,
+                            editorDirty = false
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _snackMessages.tryEmit(err.message ?: "تعذر قراءة الملف.")
+                }
+        }
+    }
+
+    fun updateEditorContent(content: String) {
+        _sandboxState.update {
+            it.copy(selectedFileContent = content, editorDirty = true)
+        }
+    }
+
+    fun saveActiveEditorFile() {
+        val name = _sandboxState.value.selectedFileName ?: return
+        saveWorkspaceFile(name, _sandboxState.value.selectedFileContent)
+    }
+
+    fun saveWorkspaceFile(relativePath: String, content: String) {
+        viewModelScope.launch {
+            val res = toolManager.executeTool(
+                toolKind = ToolKind.FILE_WRITE,
+                args = buildJsonObject {
+                    put("path", relativePath)
+                    put("content", content)
+                },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = true
+            )
+            _snackMessages.tryEmit(if (res.success) res.output else res.errorMessage.orEmpty())
+            refreshWorkspaceAndProjects()
+            openWorkspaceFile(relativePath)
+        }
+    }
+
+    fun runEditorPythonFile() {
+        val name = _sandboxState.value.selectedFileName ?: return
+        val content = _sandboxState.value.selectedFileContent
+        if (content.isBlank()) return
+        viewModelScope.launch {
+            saveWorkspaceFile(name, content)
+            _sandboxState.update {
+                it.copy(pythonCode = content, pythonRunning = true, pythonOutput = "جاري تشغيل $name عبر Python 3.11...")
+            }
+            val result = toolManager.executeTool(
+                toolKind = ToolKind.PYTHON_EXEC,
+                args = buildJsonObject { put("code", content) },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = true
+            )
+            val text = if (result.success) result.output else (result.errorMessage ?: "فشل التنفيذ")
+            _sandboxState.update { it.copy(pythonRunning = false, pythonOutput = text) }
+            refreshWorkspaceAndProjects()
+        }
+    }
+
+    fun deleteWorkspaceFile(relativePath: String) {
+        viewModelScope.launch {
+            val res = toolManager.executeTool(
+                toolKind = ToolKind.FILE_DELETE,
+                args = buildJsonObject { put("path", relativePath) },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = false
+            )
+            if (res.success) {
+                _sandboxState.update {
+                    if (it.selectedFileName == relativePath) {
+                        it.copy(selectedFileName = null, selectedFileContent = "", editorDirty = false)
+                    } else it
+                }
+                _snackMessages.tryEmit(res.output)
+            } else {
+                _snackMessages.tryEmit(res.errorMessage.orEmpty())
+            }
+            refreshWorkspaceAndProjects()
+        }
+    }
+
     fun updatePythonCode(code: String) {
         _sandboxState.update { it.copy(pythonCode = code) }
     }
@@ -422,7 +802,58 @@ class AgentEnvironmentViewModel(
             )
             val text = if (result.success) result.output else (result.errorMessage ?: "فشل التنفيذ")
             _sandboxState.update { it.copy(pythonRunning = false, pythonOutput = text) }
-            refreshWorkspaceFiles()
+            refreshWorkspaceAndProjects()
+        }
+    }
+
+    fun updateTestPattern(pattern: String) {
+        _sandboxState.update { it.copy(testPattern = pattern) }
+    }
+
+    fun runProjectTests() {
+        if (_sandboxState.value.testRunning) return
+        val pattern = _sandboxState.value.testPattern.ifBlank { "test*.py" }
+        val targetPath = _sandboxState.value.testTargetPath
+        viewModelScope.launch {
+            _sandboxState.update {
+                it.copy(
+                    testRunning = true,
+                    testOutput = "جاري تشغيل اختبارات unittest ($pattern)..."
+                )
+            }
+            val result = toolManager.executeTool(
+                toolKind = ToolKind.TEST_RUN,
+                args = buildJsonObject {
+                    put("pattern", pattern)
+                    if (targetPath.isNotBlank()) put("path", targetPath)
+                },
+                taskRunId = null,
+                bypassGatekeeperForDirectUserAction = true
+            )
+            _sandboxState.update {
+                it.copy(
+                    testRunning = false,
+                    testLastPassed = result.success,
+                    testOutput = if (result.success) result.output else (result.errorMessage ?: "فشلت الاختبارات")
+                )
+            }
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _sandboxState.update { it.copy(searchQuery = query) }
+    }
+
+    fun runProjectSearch() {
+        val query = _sandboxState.value.searchQuery.trim()
+        if (query.isEmpty()) {
+            _sandboxState.update { it.copy(searchHits = emptyList()) }
+            return
+        }
+        viewModelScope.launch {
+            _sandboxState.update { it.copy(isSearching = true) }
+            val hits = toolManager.fileTool.searchInFiles(query)
+            _sandboxState.update { it.copy(isSearching = false, searchHits = hits) }
         }
     }
 
@@ -450,75 +881,23 @@ class AgentEnvironmentViewModel(
             _sandboxState.update {
                 it.copy(shellHistory = (it.shellHistory + reply).takeLast(60))
             }
-            refreshWorkspaceFiles()
-        }
-    }
-
-    fun refreshWorkspaceFiles() {
-        viewModelScope.launch {
-            val files = toolManager.fileTool.listFiles()
-            _sandboxState.update { it.copy(workspaceFiles = files) }
-        }
-    }
-
-    fun openWorkspaceFile(relativePath: String) {
-        viewModelScope.launch {
-            runCatching { toolManager.fileTool.readFile(relativePath) }
-                .onSuccess { content ->
-                    _sandboxState.update {
-                        it.copy(selectedFileName = relativePath, selectedFileContent = content)
-                    }
-                }
-                .onFailure { err ->
-                    _snackMessages.tryEmit(err.message ?: "تعذر قراءة الملف.")
-                }
-        }
-    }
-
-    fun saveWorkspaceFile(relativePath: String, content: String) {
-        viewModelScope.launch {
-            val res = toolManager.executeTool(
-                toolKind = ToolKind.FILE_WRITE,
-                args = buildJsonObject {
-                    put("path", relativePath)
-                    put("content", content)
-                },
-                taskRunId = null,
-                bypassGatekeeperForDirectUserAction = true
-            )
-            _snackMessages.tryEmit(if (res.success) res.output else res.errorMessage.orEmpty())
-            refreshWorkspaceFiles()
-            openWorkspaceFile(relativePath)
-        }
-    }
-
-    fun deleteWorkspaceFile(relativePath: String) {
-        viewModelScope.launch {
-            val res = toolManager.executeTool(
-                toolKind = ToolKind.FILE_DELETE,
-                args = buildJsonObject { put("path", relativePath) },
-                taskRunId = null,
-                bypassGatekeeperForDirectUserAction = false
-            )
-            if (res.success) {
-                _sandboxState.update {
-                    if (it.selectedFileName == relativePath) {
-                        it.copy(selectedFileName = null, selectedFileContent = "")
-                    } else it
-                }
-                _snackMessages.tryEmit(res.output)
-            } else {
-                _snackMessages.tryEmit(res.errorMessage.orEmpty())
-            }
-            refreshWorkspaceFiles()
+            refreshWorkspaceAndProjects()
         }
     }
 
     fun clearWorkspace() {
         viewModelScope.launch {
             val count = toolManager.fileTool.clearWorkspace()
-            _sandboxState.update { it.copy(selectedFileName = null, selectedFileContent = "") }
-            refreshWorkspaceFiles()
+            repository.updateSessionProject(_activeSessionId.value, "")
+            _sandboxState.update {
+                it.copy(
+                    selectedFileName = null,
+                    selectedFileContent = "",
+                    editorDirty = false,
+                    searchHits = emptyList()
+                )
+            }
+            refreshWorkspaceAndProjects()
             _snackMessages.tryEmit("تم تنظيف مساحة العمل ($count عنصر).")
         }
     }
@@ -555,6 +934,14 @@ class AgentEnvironmentViewModel(
 
     fun updateThreadCount(threads: Int) {
         viewModelScope.launch { settingsStore.updateThreadCount(threads) }
+    }
+
+    fun updateFlashAttentionEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.updateFlashAttentionEnabled(enabled) }
+    }
+
+    fun updateKvCacheQuantizedQ8(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.updateKvCacheQuantizedQ8(enabled) }
     }
 
     fun updateTemperature(temp: Float) {
