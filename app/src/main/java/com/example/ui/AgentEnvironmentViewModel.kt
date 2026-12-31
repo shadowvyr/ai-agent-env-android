@@ -181,6 +181,10 @@ class AgentEnvironmentViewModel(
 
     init {
         viewModelScope.launch {
+            // One-time migration to the safe profile (4 threads, partial GPU)
+            // for installs carrying the old aggressive defaults. Runs once;
+            // later user changes in Settings are never overwritten.
+            settingsStore.applySafeDefaultsOnceIfNeeded()
             repository.ensureDefaultPolicies()
             val sid = repository.ensureDefaultSession(engineManager.activeModelEntity()?.id)
             _activeSessionId.value = sid

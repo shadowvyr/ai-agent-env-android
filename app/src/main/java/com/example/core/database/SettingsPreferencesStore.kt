@@ -57,10 +57,37 @@ class SettingsPreferencesStore(private val context: Context) {
         val AUTO_INJECT_MEMORY = booleanPreferencesKey("auto_inject_memory")
         val DARK_THEME_ENABLED = booleanPreferencesKey("dark_theme_enabled")
         val LAST_ACTIVE_MODEL_ID = stringPreferencesKey("last_active_model_id")
+        // One-time migration marker: set after applying the safe POCO X7 Pro
+        // defaults (4 threads, partial GPU offload) to existing installs.
+        val SAFE_DEFAULTS_V2_APPLIED = booleanPreferencesKey("safe_defaults_v2_applied")
     }
 
     private val maxSupportedCores: Int
         get() = Runtime.getRuntime().availableProcessors().coerceIn(4, 16)
+
+    /**
+     * One-time migration for installs that still carry the old aggressive
+     * defaults (all cores = 8 threads, GPU offload = all layers), which made
+     * the device heat up and throttle system-wide with a 4B Q4 model.
+     * Applies the safe profile exactly once, then never touches user choices
+     * again — anything the user changes afterwards in Settings is preserved.
+     * Only thread count and GPU layers are adjusted; theme, temperature,
+     * memory and model selection are left untouched.
+     */
+    suspend fun applySafeDefaultsOnceIfNeeded() {
+        context.agentSettingsDataStore.edit { prefs ->
+            if (prefs[Keys.SAFE_DEFAULTS_V2_APPLIED] == true) return@edit
+            val currentThreads = prefs[Keys.THREAD_COUNT]
+            if (currentThreads == null || currentThreads > 4) {
+                prefs[Keys.THREAD_COUNT] = recommendedCpuThreads()
+            }
+            val currentGpuLayers = prefs[Keys.GPU_OFFLOAD_LAYERS]
+            if (currentGpuLayers == null || currentGpuLayers > 18) {
+                prefs[Keys.GPU_OFFLOAD_LAYERS] = 18
+            }
+            prefs[Keys.SAFE_DEFAULTS_V2_APPLIED] = true
+        }
+    }
 
     val settings: Flow<EngineSettings> = context.agentSettingsDataStore.data.map { prefs ->
         EngineSettings(
