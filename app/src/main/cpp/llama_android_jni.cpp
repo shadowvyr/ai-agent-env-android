@@ -335,7 +335,11 @@ Java_com_example_engine_LlamaJniBridge_nativeLoadModel(
     auto cparams = llama_context_default_params();
     const int32_t clampedCtx = contextTokens < 256 ? 256 : (contextTokens > 8192 ? 8192 : contextTokens);
     const int32_t clampedThreads = threadCount < 1 ? 1 : (threadCount > 16 ? 16 : threadCount);
-    const uint32_t batchCap = static_cast<uint32_t>(clampedCtx < 512 ? clampedCtx : 512);
+    // n_batch/n_ubatch were capped at 512, forcing the ~800-1500 token system
+    // prompt + history to be prefilled in many small sequential chunks.
+    // 2048 lets a single decode pass process the whole prompt (much faster TTFT),
+    // at the cost of a modest, bounded compute-buffer bump.
+    const uint32_t batchCap = static_cast<uint32_t>(clampedCtx < 2048 ? clampedCtx : 2048);
     cparams.n_ctx = static_cast<uint32_t>(clampedCtx);
     cparams.n_batch = batchCap;
     cparams.n_ubatch = batchCap;
@@ -673,8 +677,11 @@ Java_com_example_engine_LlamaJniBridge_nativeGenerateCompletion(
                 const auto now = std::chrono::steady_clock::now();
                 const auto sinceFlushMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFlushTime).count();
 
-                // Flush smoothly on word boundaries, buffer threshold (>=16 bytes), or 35ms interval
-                const bool shouldFlush = candidateLen >= 16 || sinceFlushMs >= 35 || containsWordBoundary(candidate);
+                // Flush in larger chunks (was >=16 bytes / word boundary, which
+                // fires a JNI call + Compose recomposition almost per token).
+                // First token flushes immediately so TTFT feels instant.
+                const bool isFirstFlush = (generatedCount <= 2);
+                const bool shouldFlush = isFirstFlush || candidateLen >= 48 || sinceFlushMs >= 50;
                 if (shouldFlush) {
                     size_t validLen = validUtf8PrefixLen(candidate);
                     if (validLen > 0) {

@@ -15,15 +15,21 @@ private val Context.agentSettingsDataStore by preferencesDataStore(name = "agent
 fun recommendedCpuThreads(availableCores: Int = Runtime.getRuntime().availableProcessors()): Int {
     val cores = availableCores.coerceAtLeast(1)
     return when {
-        cores >= 8 -> 6
-        cores >= 6 -> 4
-        cores >= 4 -> 3
+        // Use all big cores on modern phones: leaving 2 cores idle starves
+        // llama.cpp decode (the main cause of multi-minute first-token latency
+        // on 8-core devices). Cap at 8 to avoid thermal throttling overshoot.
+        cores >= 8 -> 8
+        cores >= 6 -> 6
+        cores >= 4 -> 4
         else -> cores
     }
 }
 
 data class EngineSettings(
-    val contextTokens: Int = 4096,
+    // 2048 default: halves KV-cache allocation and prompt prefill time vs 4096,
+    // which is the single biggest first-token latency win on phones.
+    // Users can still raise it to 4096/8192 in SecurityPolicyScreen.
+    val contextTokens: Int = 2048,
     val threadCount: Int = recommendedCpuThreads(),
     val flashAttentionEnabled: Boolean = true,
     val kvCacheQuantizedQ8: Boolean = true,
@@ -52,7 +58,7 @@ class SettingsPreferencesStore(private val context: Context) {
 
     val settings: Flow<EngineSettings> = context.agentSettingsDataStore.data.map { prefs ->
         EngineSettings(
-            contextTokens = (prefs[Keys.CONTEXT_TOKENS] ?: 4096).coerceIn(512, 8192),
+            contextTokens = (prefs[Keys.CONTEXT_TOKENS] ?: 2048).coerceIn(512, 8192),
             threadCount = (prefs[Keys.THREAD_COUNT] ?: recommendedCpuThreads()).coerceIn(1, maxSupportedCores),
             flashAttentionEnabled = prefs[Keys.FLASH_ATTENTION_ENABLED] ?: true,
             kvCacheQuantizedQ8 = prefs[Keys.KV_CACHE_Q8_ENABLED] ?: true,

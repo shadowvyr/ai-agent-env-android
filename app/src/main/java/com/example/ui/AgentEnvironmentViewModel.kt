@@ -547,6 +547,21 @@ class AgentEnvironmentViewModel(
 
             val currentSettings = settings.value
 
+            // Batch streaming tokens: flush to StateFlow at most every ~50ms
+            // instead of recomposing the whole chat on every single token.
+            val pendingDelta = StringBuilder()
+            var lastFlushMs = 0L
+            fun flushStreamingDraft(force: Boolean = false) {
+                val now = System.currentTimeMillis()
+                if (!force && pendingDelta.isEmpty()) return
+                if (!force && now - lastFlushMs < 50L) return
+                if (pendingDelta.isNotEmpty()) {
+                    _streamingDraft.update { it + pendingDelta.toString() }
+                    pendingDelta.clear()
+                }
+                lastFlushMs = now
+            }
+
             try {
                 orchestrator.runAutonomousTask(
                     sessionId = sessionId,
@@ -560,20 +575,26 @@ class AgentEnvironmentViewModel(
                         is AgentExecutionEvent.RunStarted -> Unit
                         is AgentExecutionEvent.TelemetryUpdated -> _agentTelemetry.value = ev.telemetry
                         is AgentExecutionEvent.ThinkingState -> _isModelThinking.value = ev.isThinking
-                        is AgentExecutionEvent.TokenDelta -> _streamingDraft.update { it + ev.text }
+                        is AgentExecutionEvent.TokenDelta -> {
+                            pendingDelta.append(ev.text)
+                            flushStreamingDraft()
+                        }
                         is AgentExecutionEvent.StepUpdated -> {
+                            flushStreamingDraft(force = true)
                             _streamingDraft.value = ""
                             _isModelThinking.value = false
                             _liveAgentSteps.update { it + ev.step }
                             refreshWorkspaceAndProjects()
                         }
                         is AgentExecutionEvent.Completed -> {
+                            flushStreamingDraft(force = true)
                             _streamingDraft.value = ""
                             _isModelThinking.value = false
                             _agentTelemetry.value = ev.telemetry
                             _lastProducedFiles.value = ev.producedFiles
                         }
                         is AgentExecutionEvent.Failed -> {
+                            flushStreamingDraft(force = true)
                             _streamingDraft.value = ""
                             _isModelThinking.value = false
                             _agentTelemetry.value = ev.telemetry
@@ -582,6 +603,7 @@ class AgentEnvironmentViewModel(
                     }
                 }
             } finally {
+                flushStreamingDraft(force = true)
                 _streamingDraft.value = ""
                 _isModelThinking.value = false
                 _isBusy.value = false

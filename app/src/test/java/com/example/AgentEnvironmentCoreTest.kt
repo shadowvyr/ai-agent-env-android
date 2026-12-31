@@ -277,8 +277,8 @@ class AgentEnvironmentCoreTest {
 
     @Test
     fun `recommended cpu threads and q8 kv cache estimation match mobile optimization targets`() {
-        assertEquals(6, recommendedCpuThreads(8))
-        assertEquals(4, recommendedCpuThreads(6))
+        assertEquals(8, recommendedCpuThreads(8))
+        assertEquals(6, recommendedCpuThreads(6))
         val ramQ8 = GgufInspector.estimateMemoryMb(
             fileSizeBytes = 2_740L * 1024L * 1024L,
             architecture = "qwen35",

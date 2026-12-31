@@ -516,6 +516,21 @@ class LlamaEngineManager(
                                 tokensPerSecond: Float,
                                 processRssMb: Long
                             ) {
+                                // Avoid a /proc/meminfo read + two StateFlow updates on
+                                // every progress tick (up to every 250ms while the CPU
+                                // is already saturated by generation). Update memory
+                                // counters only once every ~16 progress events.
+                                val tokens = tokensGenerated
+                                if (tokens % 16 != 0 && tokens > 0) {
+                                    _runtimeState.update { state ->
+                                        state.copy(
+                                            generatedTokensCount = tokens,
+                                            lastTokensPerSecond = tokensPerSecond,
+                                            processRamMb = if (processRssMb > 0L) processRssMb else state.processRamMb
+                                        )
+                                    }
+                                    return
+                                }
                                 val (availMb, totalMb) = GgufInspector.queryDeviceMemoryMb(context)
                                 _runtimeState.update { state ->
                                     state.copy(

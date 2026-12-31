@@ -363,6 +363,10 @@ class AgentOrchestrator(
             var streamError: String? = null
             var lastTps = 0f
             var detectedPythonFence = false
+            // Coalesce visible deltas: emit at most one TokenDelta per ~50ms
+            // (or when a chunk is large) so the UI doesn't recompose per token.
+            val pendingVisible = StringBuilder()
+            var lastEmitMs = 0L
 
             engineManager.streamCompletion(
                 systemPrompt = systemPrompt,
@@ -387,8 +391,16 @@ class AgentOrchestrator(
                                     currentVis.contains("```py\r", ignoreCase = true)
                                 ) {
                                     detectedPythonFence = true
+                                    pendingVisible.clear()
                                 } else {
-                                    emit(AgentExecutionEvent.TokenDelta(parsedChunk.visibleDelta))
+                                    pendingVisible.append(parsedChunk.visibleDelta)
+                                    val nowMs = System.currentTimeMillis()
+                                    if (nowMs - lastEmitMs >= 50L || pendingVisible.length >= 48) {
+                                        val toEmit = pendingVisible.toString()
+                                        pendingVisible.clear()
+                                        lastEmitMs = nowMs
+                                        emit(AgentExecutionEvent.TokenDelta(toEmit))
+                                    }
                                 }
                             }
                         }
@@ -401,8 +413,12 @@ class AgentOrchestrator(
                         if (tail.visibleDelta.isNotEmpty()) {
                             visibleBuffer.append(tail.visibleDelta)
                             if (!detectedPythonFence && !visibleBuffer.toString().contains("```py", ignoreCase = true)) {
-                                emit(AgentExecutionEvent.TokenDelta(tail.visibleDelta))
+                                pendingVisible.append(tail.visibleDelta)
                             }
+                        }
+                        if (pendingVisible.isNotEmpty() && !detectedPythonFence) {
+                            emit(AgentExecutionEvent.TokenDelta(pendingVisible.toString()))
+                            pendingVisible.clear()
                         }
                     }
                     is EngineStreamEvent.Failed -> {

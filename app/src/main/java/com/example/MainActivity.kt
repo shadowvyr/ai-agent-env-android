@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -209,6 +210,9 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
 
         val appScaffold: @Composable () -> Unit = {
             Scaffold(
+                // safeDrawing already includes the IME inset. Consume it here so each
+                // screen applies imePadding() exactly once — otherwise the keyboard
+                // height is added twice and the whole UI jumps up by ~2x keyboard height.
                 contentWindowInsets = WindowInsets.safeDrawing,
                 containerColor = MaterialTheme.colorScheme.background,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -298,7 +302,8 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding),
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding),
                     contentAlignment = Alignment.TopCenter
                 ) {
                     NavHost(

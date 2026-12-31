@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -66,6 +67,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -144,6 +146,12 @@ fun WorkspaceScreen(
         messages.filter { it.role != MessageRole.TOOL }
     }
 
+    // Smooth auto-follow: only scroll while the user is pinned to the bottom.
+    // Remember the last message count so we can jump instantly on new messages,
+    // and nudge by a small amount while streaming instead of hard-jumping.
+    var lastMessageCount by remember { mutableStateOf(0) }
+    var pinnedToBottom by remember { mutableStateOf(true) }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -160,27 +168,52 @@ fun WorkspaceScreen(
     val hasRealTelemetry = agentTelemetry != null &&
         (agentTelemetry.planSteps.isNotEmpty() || liveAgentSteps.isNotEmpty())
 
-    LaunchedEffect(visibleMessages.size, liveAgentSteps.size, hasRealTelemetry, isBusy) {
+    // Track whether the user is at (or near) the bottom; stop auto-scrolling
+    // as soon as they scroll up to read earlier messages.
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) true else {
+                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= total - 1
+            }
+        }.collect { atBottom ->
+            // Only update while a scroll is in progress or streaming is active
+            // to avoid fighting the programmatic scroll below.
+            if (listState.isScrollInProgress || isBusy) {
+                pinnedToBottom = atBottom
+            }
+        }
+    }
+
+    LaunchedEffect(visibleMessages.size, liveAgentSteps.size, hasRealTelemetry) {
         val extra = (if (hasRealTelemetry) 1 else 0) + (if (showStreamingBlock) 1 else 0)
         val total = visibleMessages.size + extra
-        if (total > 0) {
+        val isNewMessage = visibleMessages.size > lastMessageCount
+        lastMessageCount = visibleMessages.size
+        if (total > 0 && (isNewMessage || pinnedToBottom)) {
             listState.scrollToItem((total - 1).coerceAtLeast(0))
         }
     }
 
-    LaunchedEffect(isBusy) {
-        while (isBusy) {
-            delay(240L)
-            val total = visibleMessages.size + (if (hasRealTelemetry) 1 else 0) + 1
-            if (total > 0 && !listState.isScrollInProgress) {
-                listState.scrollToItem((total - 1).coerceAtLeast(0))
-            }
+    // While streaming, gently nudge toward the bottom every 120ms instead of
+    // a hard scrollToItem jump on every token batch.
+    LaunchedEffect(isBusy, streamingDraft.length) {
+        if (!isBusy || !pinnedToBottom) return@LaunchedEffect
+        delay(120L)
+        val extra = (if (hasRealTelemetry) 1 else 0) + 1
+        val total = visibleMessages.size + extra
+        if (total > 0 && !listState.isScrollInProgress) {
+            runCatching { listState.scrollBy(240f) }
         }
     }
 
     Column(
         modifier = modifier
             .fillMaxSize()
+            // IME inset is consumed exactly once (see MainActivity): the Scaffold
+            // already consumed safeDrawing, so this only adds the keyboard height.
             .imePadding()
             .padding(horizontal = 14.dp)
     ) {
@@ -829,7 +862,15 @@ private fun StreamingAssistantView(
             )
         }
         if (streamingDraft.isNotBlank()) {
-            FormattedAssistantMessage(content = streamingDraft)
+            // While streaming, render plain text: re-parsing markdown code fences
+            // on every token batch is a major source of jank / char-by-char lag.
+            // The final saved message still goes through FormattedAssistantMessage.
+            Text(
+                text = streamingDraft,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }
