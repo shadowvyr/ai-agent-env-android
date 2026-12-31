@@ -92,12 +92,60 @@ find_program(AIAGENT_HOST_CXX_COMPILER NAMES g++ clang++ c++)
 # so gating on it silently disables Vulkan. CMAKE_CROSSCOMPILING is the
 # reliable signal here (ggml's own vulkan-shaders-gen host sub-build keys
 # off it too). The Vulkan headers/lib come from the NDK sysroot.
+# NOTE: AGP passes the NDK toolchain file but does NOT set CMAKE_ANDROID,
+# so gating on it silently disables Vulkan. CMAKE_CROSSCOMPILING is the
+# reliable signal here (ggml's own vulkan-shaders-gen host sub-build keys
+# off it too). The Vulkan headers/lib come from the NDK sysroot.
 if(CMAKE_CROSSCOMPILING AND AIAGENT_HOST_C_COMPILER AND AIAGENT_HOST_CXX_COMPILER)
     message(STATUS "Enabling GGML_VULKAN (host compilers: ${AIAGENT_HOST_C_COMPILER}, ${AIAGENT_HOST_CXX_COMPILER})")
     set(GGML_VULKAN ON CACHE BOOL "" FORCE)
 else()
     message(WARNING "Vulkan disabled: crosscompiling=${CMAKE_CROSSCOMPILING} hostC=${AIAGENT_HOST_C_COMPILER} hostCXX=${AIAGENT_HOST_CXX_COMPILER} — falling back to CPU SIMD only")
     set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+endif()
+
+# ggml-vulkan includes <vulkan/vulkan.hpp> (the C++ Vulkan-Hpp headers), which
+# the NDK sysroot does NOT ship (it only has the C vulkan.h). Fetch matching
+# Vulkan-Headers (C) + Vulkan-Hpp (C++) at the same SDK version and put them
+# FIRST on ggml-vulkan's include path below, so the C/C++ pair always agrees
+# on VK_HEADER_VERSION (vulkan.hpp static-asserts it). libvulkan itself still
+# comes from the NDK sysroot stub at link time.
+set(AIAGENT_VK_HEADERS_DIR "${CMAKE_BINARY_DIR}/vk_headers/Vulkan-Headers")
+set(AIAGENT_VK_HPP_DIR "${CMAKE_BINARY_DIR}/vk_headers/Vulkan-Hpp")
+set(AIAGENT_VK_HEADERS_OK FALSE)
+if(GGML_VULKAN)
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        if(NOT EXISTS "${AIAGENT_VK_HEADERS_DIR}/include/vulkan/vulkan_core.h")
+            message(STATUS "Fetching Vulkan-Headers (vulkan-sdk-1.4.370.0) into ${AIAGENT_VK_HEADERS_DIR}...")
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" clone --depth 1 --branch vulkan-sdk-1.4.370.0
+                        https://github.com/KhronosGroup/Vulkan-Headers.git "${AIAGENT_VK_HEADERS_DIR}"
+                RESULT_VARIABLE AIAGENT_VK_HEADERS_CLONE_RES)
+        else()
+            set(AIAGENT_VK_HEADERS_CLONE_RES 0)
+        endif()
+        if(NOT EXISTS "${AIAGENT_VK_HPP_DIR}/vulkan/vulkan.hpp")
+            message(STATUS "Fetching Vulkan-Hpp (v1.4.370) into ${AIAGENT_VK_HPP_DIR}...")
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" clone --depth 1 --branch v1.4.370
+                        https://github.com/KhronosGroup/Vulkan-Hpp.git "${AIAGENT_VK_HPP_DIR}"
+                RESULT_VARIABLE AIAGENT_VK_HPP_CLONE_RES)
+        else()
+            set(AIAGENT_VK_HPP_CLONE_RES 0)
+        endif()
+        if(AIAGENT_VK_HEADERS_CLONE_RES EQUAL 0 AND AIAGENT_VK_HPP_CLONE_RES EQUAL 0
+           AND EXISTS "${AIAGENT_VK_HEADERS_DIR}/include/vulkan/vulkan_core.h"
+           AND EXISTS "${AIAGENT_VK_HPP_DIR}/vulkan/vulkan.hpp")
+            set(AIAGENT_VK_HEADERS_OK TRUE)
+        else()
+            message(WARNING "Failed to fetch Vulkan headers (Headers res=${AIAGENT_VK_HEADERS_CLONE_RES}, Hpp res=${AIAGENT_VK_HPP_CLONE_RES}) — falling back to CPU SIMD only")
+            set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+        endif()
+    else()
+        message(WARNING "Git not found, cannot fetch Vulkan headers — falling back to CPU SIMD only")
+        set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+    endif()
 endif()
 
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
@@ -111,6 +159,17 @@ set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
 set(LLAMA_TOOLS_INSTALL OFF CACHE BOOL "" FORCE)
 
 add_subdirectory("${LLAMA_CPP_DIR}" llama_build)
+
+# Put the fetched C headers + C++ Vulkan-Hpp FIRST on ggml-vulkan's include
+# path (before the NDK sysroot) so <vulkan/vulkan.hpp> resolves and the
+# C/C++ pair agrees on VK_HEADER_VERSION. PRIVATE only: the public ggml
+# headers do not expose Vulkan types, so nothing leaks to our JNI target.
+if(AIAGENT_VK_HEADERS_OK AND TARGET ggml-vulkan)
+    target_include_directories(ggml-vulkan BEFORE PRIVATE
+        "${AIAGENT_VK_HEADERS_DIR}/include"
+        "${AIAGENT_VK_HPP_DIR}")
+    message(STATUS "ggml-vulkan include dirs prepended: ${AIAGENT_VK_HEADERS_DIR}/include, ${AIAGENT_VK_HPP_DIR}")
+endif()
 
 add_library(llama_android SHARED
     llama_android_jni.cpp
