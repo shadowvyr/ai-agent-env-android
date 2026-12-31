@@ -277,8 +277,10 @@ class AgentEnvironmentCoreTest {
 
     @Test
     fun `recommended cpu threads and q8 kv cache estimation match mobile optimization targets`() {
-        assertEquals(8, recommendedCpuThreads(8))
-        assertEquals(6, recommendedCpuThreads(6))
+        // Safe thermal default: 4 threads even on 8-core phones, so a 4B
+        // model does not heat the device into system-wide throttling.
+        assertEquals(4, recommendedCpuThreads(8))
+        assertEquals(4, recommendedCpuThreads(6))
         val ramQ8 = GgufInspector.estimateMemoryMb(
             fileSizeBytes = 2_740L * 1024L * 1024L,
             architecture = "qwen35",

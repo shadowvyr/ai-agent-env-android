@@ -204,7 +204,7 @@ fun SecurityPolicyScreen(
                             Text("تسريع GPU عبر Vulkan", style = MaterialTheme.typography.bodyLarge)
                             Text(
                                 if (runtimeState.supportsGpuOffload) {
-                                    "تفريغ طبقات النموذج إلى معالج الرسوميات لتسريع المعالجة والتوليد"
+                                    "الوضع الجزئي الموصى به: سرعة أعلى من CPU بدون سخونة زائدة. الكل = أسرع لكن أثقل على الحرارة."
                                 } else {
                                     "غير مدمج في هذه الحزمة — يعمل المحرك على CPU (SIMD)"
                                 },

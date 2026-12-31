@@ -217,6 +217,54 @@ fun WorkspaceScreen(
             .imePadding()
             .padding(horizontal = 14.dp)
     ) {
+        // Live model status strip (Edge Gallery style): loaded model, tok/s,
+        // GPU/CPU and RAM at a glance. Nothing auto-starts; loading is manual
+        // from the Models screen.
+        if (runtimeState.activeModelName != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+                Text(
+                    text = runtimeState.activeModelName ?: "",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Text(
+                    text = buildList {
+                        if (runtimeState.lastTokensPerSecond > 0f) {
+                            add("${"%.1f".format(runtimeState.lastTokensPerSecond)} tok/s")
+                        }
+                        add(
+                            when {
+                                runtimeState.gpuAccelerationActive ->
+                                    "GPU • ${runtimeState.activeGpuLayers} طبقة"
+                                runtimeState.supportsGpuOffload -> "GPU متاح"
+                                else -> "CPU"
+                            }
+                        )
+                        if (runtimeState.processRamMb > 0L) {
+                            add("${runtimeState.processRamMb} MB RAM")
+                        }
+                    }.joinToString(" • "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
         // Conversation or Clean Zero-State Home
         Box(modifier = Modifier.weight(1f)) {
             if (visibleMessages.isEmpty() && !hasRealTelemetry && !showStreamingBlock) {
@@ -597,16 +645,24 @@ private fun AgentEmptyHome(
                 textAlign = TextAlign.Center
             )
         } else {
+            Text(
+                text = "استورد نموذج GGUF وفعّله من صفحة النماذج، ثم عُد هنا للدردشة أو تكليف الوكيل. لن يبدأ النموذج تلقائياً.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 24.dp)
+            )
+            Spacer(Modifier.height(8.dp))
             Surface(
                 onClick = onNavigateToModels,
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                color = MaterialTheme.colorScheme.primary,
                 shape = RoundedCornerShape(999.dp),
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("empty_go_models_button")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -614,12 +670,12 @@ private fun AgentEmptyHome(
                         imageVector = Icons.Default.Memory,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.primary
+                        tint = MaterialTheme.colorScheme.onPrimary
                     )
                     Text(
-                        text = "استورد أو فعّل نموذج GGUF للبدء",
+                        text = "فتح مكتبة النماذج",
                         style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                        color = MaterialTheme.colorScheme.onPrimary
                     )
                 }
             }

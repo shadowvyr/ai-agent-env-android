@@ -15,11 +15,10 @@ private val Context.agentSettingsDataStore by preferencesDataStore(name = "agent
 fun recommendedCpuThreads(availableCores: Int = Runtime.getRuntime().availableProcessors()): Int {
     val cores = availableCores.coerceAtLeast(1)
     return when {
-        // Use all big cores on modern phones: leaving 2 cores idle starves
-        // llama.cpp decode (the main cause of multi-minute first-token latency
-        // on 8-core devices). Cap at 8 to avoid thermal throttling overshoot.
-        cores >= 8 -> 8
-        cores >= 6 -> 6
+        // Safe default for a 4B Q4 model on phones (e.g. POCO X7 Pro):
+        // 4 threads keep decode fast without saturating every core, which
+        // previously heated the device until Android throttled the whole
+        // system ("turtle phone"). Users can raise it in Settings.
         cores >= 4 -> 4
         else -> cores
     }
@@ -34,7 +33,10 @@ data class EngineSettings(
     val flashAttentionEnabled: Boolean = true,
     val kvCacheQuantizedQ8: Boolean = true,
     val gpuAccelerationEnabled: Boolean = true,
-    val gpuOffloadLayers: Int = 99,
+    // Partial offload by default (~half of a 4B model's layers): GPU speeds
+    // up generation without heating the device the way a full offload did.
+    // 999 still means "all layers" for users who explicitly want it.
+    val gpuOffloadLayers: Int = 18,
     val temperature: Float = 0.4f,
     val maxAgentSteps: Int = 6,
     val autoInjectMemory: Boolean = true,
@@ -67,7 +69,7 @@ class SettingsPreferencesStore(private val context: Context) {
             flashAttentionEnabled = prefs[Keys.FLASH_ATTENTION_ENABLED] ?: true,
             kvCacheQuantizedQ8 = prefs[Keys.KV_CACHE_Q8_ENABLED] ?: true,
             gpuAccelerationEnabled = prefs[Keys.GPU_ACCELERATION_ENABLED] ?: true,
-            gpuOffloadLayers = (prefs[Keys.GPU_OFFLOAD_LAYERS] ?: 99).coerceIn(0, 999),
+            gpuOffloadLayers = (prefs[Keys.GPU_OFFLOAD_LAYERS] ?: 18).coerceIn(0, 999),
             temperature = prefs[Keys.TEMPERATURE] ?: 0.4f,
             maxAgentSteps = prefs[Keys.MAX_AGENT_STEPS] ?: 6,
             autoInjectMemory = prefs[Keys.AUTO_INJECT_MEMORY] ?: true,
