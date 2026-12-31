@@ -56,6 +56,132 @@ class LlamaEngineManager(
         }
     }
 
+    suspend fun verifyModelCompatibility(
+        model: ModelEntity,
+        contextTokens: Int,
+        threadCount: Int
+    ): Result<ModelEntity> = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            refreshDeviceMemory()
+            val file = File(model.localPath)
+            if (!file.exists()) {
+                val updated = model.copy(
+                    compatibilityStatus = CompatibilityStatus.MISSING_FILE,
+                    compatibilityMessage = "ملف النموذج غير موجود في ذاكرة التطبيق."
+                )
+                repository.upsertModel(updated)
+                return@withLock Result.failure(IllegalStateException(updated.compatibilityMessage))
+            }
+
+            if (LlamaJniBridge.availability != NativeEngineAvailability.AVAILABLE) {
+                return@withLock Result.failure(
+                    IllegalStateException("لا يمكن إعلان التوافق: ${LlamaJniBridge.statusDescription}")
+                )
+            }
+
+            val safeCtx = contextTokens.coerceIn(512, GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
+            val safeThreads = threadCount.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
+            val estimatedRamMb = GgufInspector.estimateMemoryForModel(model, safeCtx)
+            val (availRamMb, _) = GgufInspector.queryDeviceMemoryMb(context)
+            if (availRamMb > 0L && estimatedRamMb > (availRamMb * 1.15).toLong()) {
+                val msg = "الذاكرة المتاحة (${availRamMb}MB) أقل من المطلوب للاختبار على سياق $safeCtx (~${estimatedRamMb}MB)."
+                val updated = model.copy(
+                    contextLength = safeCtx,
+                    estimatedRamMb = estimatedRamMb,
+                    compatibilityStatus = CompatibilityStatus.WARNING_HIGH_MEMORY,
+                    compatibilityMessage = msg
+                )
+                repository.upsertModel(updated)
+                return@withLock Result.failure(IllegalStateException(msg))
+            }
+
+            if (nativeHandle != 0L) {
+                _runtimeState.update { it.copy(phase = EnginePhase.UNLOADING) }
+                LlamaJniBridge.nativeAbortGeneration(nativeHandle)
+                LlamaJniBridge.nativeUnloadModel(nativeHandle)
+                nativeHandle = 0L
+                loadedModel = null
+            }
+
+            _runtimeState.update {
+                it.copy(
+                    phase = EnginePhase.LOADING,
+                    activeModelId = model.id,
+                    activeModelName = model.displayName,
+                    activeContextTokens = safeCtx,
+                    activeThreads = safeThreads
+                )
+            }
+
+            val handle = LlamaJniBridge.nativeLoadModel(
+                modelPath = model.localPath,
+                contextTokens = safeCtx,
+                threadCount = safeThreads,
+                useMmap = true
+            )
+
+            if (handle == 0L) {
+                val nativeErr = runCatching { LlamaJniBridge.nativeGetLastError() }
+                    .getOrDefault("")
+                    .ifBlank { "فشل تحميل النموذج داخل llama.cpp؛ قد تكون المعمارية أو التنسورات أو الذاكرة غير متوافقة." }
+                val failedModel = model.copy(
+                    contextLength = safeCtx,
+                    estimatedRamMb = estimatedRamMb,
+                    compatibilityStatus = CompatibilityStatus.VERIFICATION_FAILED,
+                    compatibilityMessage = "فشل اختبار التحميل: $nativeErr"
+                )
+                repository.upsertModel(failedModel)
+                _runtimeState.update {
+                    it.copy(phase = EnginePhase.ERROR, activeModelId = null, activeModelName = null)
+                }
+                return@withLock Result.failure(IllegalStateException(failedModel.compatibilityMessage))
+            }
+
+            val actualCtx = runCatching { LlamaJniBridge.nativeGetContextLength(handle) }
+                .getOrDefault(safeCtx).takeIf { it > 0 } ?: safeCtx
+            val actualFootprintMb = runCatching { LlamaJniBridge.nativeGetModelMemoryFootprintMb(handle) }
+                .getOrDefault(estimatedRamMb).takeIf { it > 0L } ?: estimatedRamMb
+
+            val smokeResult = runGenerationSmokeTest(handle, model)
+            LlamaJniBridge.nativeUnloadModel(handle)
+            refreshDeviceMemory()
+
+            if (smokeResult.isFailure) {
+                val errMsg = smokeResult.exceptionOrNull()?.message ?: "فشل اختبار توليد النص."
+                val failedModel = model.copy(
+                    contextLength = actualCtx,
+                    estimatedRamMb = actualFootprintMb,
+                    compatibilityStatus = CompatibilityStatus.VERIFICATION_FAILED,
+                    compatibilityMessage = "تم تحميل الملف لكن فشل توليد النص: $errMsg"
+                )
+                repository.upsertModel(failedModel)
+                _runtimeState.update {
+                    it.copy(phase = EnginePhase.ERROR, activeModelId = null, activeModelName = null)
+                }
+                return@withLock Result.failure(IllegalStateException(failedModel.compatibilityMessage))
+            }
+
+            val tps = smokeResult.getOrDefault(0f)
+            val verifiedModel = model.copy(
+                contextLength = actualCtx,
+                estimatedRamMb = actualFootprintMb,
+                compatibilityStatus = CompatibilityStatus.COMPATIBLE,
+                compatibilityMessage = "تم التحقق عملياً بنجاح (${model.architecture} • ${model.quantizationLabel} • سياق $actualCtx • RAM ~${actualFootprintMb}MB • ${"%.1f".format(tps)} tok/s): نجح تحميل التنسورات وتوليد النص."
+            )
+            repository.upsertModel(verifiedModel)
+            _runtimeState.update {
+                it.copy(
+                    phase = EnginePhase.IDLE,
+                    activeModelId = null,
+                    activeModelName = null,
+                    activeContextTokens = actualCtx,
+                    lastTokensPerSecond = tps
+                )
+            }
+            Result.success(verifiedModel)
+        }
+    }
+
     suspend fun loadOrSwitchModel(
         model: ModelEntity,
         contextTokens: Int,
@@ -78,17 +204,19 @@ class LlamaEngineManager(
 
             if (LlamaJniBridge.availability != NativeEngineAvailability.AVAILABLE) {
                 return@withLock Result.failure(
-                    IllegalStateException(
-                        "تعذر تحميل النموذج للتشغيل: ${LlamaJniBridge.statusDescription}"
-                    )
+                    IllegalStateException("تعذر تحميل النموذج للتشغيل: ${LlamaJniBridge.statusDescription}")
                 )
             }
 
+            val safeCtx = contextTokens.coerceIn(512, GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
+            val safeThreads = threadCount.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
+            val dynamicEstimatedRam = GgufInspector.estimateMemoryForModel(model, safeCtx)
+
             val (availRamMb, _) = GgufInspector.queryDeviceMemoryMb(context)
-            if (availRamMb > 0L && model.estimatedRamMb > (availRamMb * 1.15).toLong()) {
+            if (availRamMb > 0L && dynamicEstimatedRam > (availRamMb * 1.15).toLong()) {
                 return@withLock Result.failure(
                     IllegalStateException(
-                        "الذاكرة المتاحة حالياً (${availRamMb}MB) غير كافية لتشغيل النموذج (يتطلب ~${model.estimatedRamMb}MB). أغلق تطبيقات أخرى أو استخدم نموذجاً أصغر."
+                        "الذاكرة المتاحة حالياً (${availRamMb}MB) غير كافية لتشغيل النموذج على سياق $safeCtx (يتطلب ~${dynamicEstimatedRam}MB). قلّل n_ctx أو أغلق تطبيقات أخرى."
                     )
                 )
             }
@@ -106,13 +234,11 @@ class LlamaEngineManager(
                     phase = EnginePhase.LOADING,
                     activeModelId = model.id,
                     activeModelName = model.displayName,
-                    activeContextTokens = contextTokens,
-                    activeThreads = threadCount
+                    activeContextTokens = safeCtx,
+                    activeThreads = safeThreads
                 )
             }
 
-            val safeCtx = contextTokens.coerceAtMost(model.contextLength.coerceAtLeast(512))
-            val safeThreads = threadCount.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
             val handle = LlamaJniBridge.nativeLoadModel(
                 modelPath = model.localPath,
                 contextTokens = safeCtx,
@@ -123,36 +249,114 @@ class LlamaEngineManager(
             if (handle == 0L) {
                 val nativeErr = runCatching { LlamaJniBridge.nativeGetLastError() }
                     .getOrDefault("")
-                    .ifBlank { "فشل محرك llama.cpp في تهيئة سياق النموذج؛ تأكد من كفاية الذاكرة وتوافق التكميم." }
-                _runtimeState.update {
-                    it.copy(
-                        phase = EnginePhase.ERROR,
-                        activeModelId = null,
-                        activeModelName = null
+                    .ifBlank { "فشل محرك llama.cpp في تهيئة سياق النموذج؛ تأكد من كفاية الذاكرة وتوافق التنسورات." }
+                repository.upsertModel(
+                    model.copy(
+                        contextLength = safeCtx,
+                        estimatedRamMb = dynamicEstimatedRam,
+                        compatibilityStatus = CompatibilityStatus.VERIFICATION_FAILED,
+                        compatibilityMessage = "فشل التحميل: $nativeErr"
                     )
+                )
+                _runtimeState.update {
+                    it.copy(phase = EnginePhase.ERROR, activeModelId = null, activeModelName = null)
                 }
                 return@withLock Result.failure(IllegalStateException(nativeErr))
             }
 
             val actualCtx = runCatching { LlamaJniBridge.nativeGetContextLength(handle) }
-                .getOrDefault(safeCtx)
-                .takeIf { it > 0 } ?: safeCtx
+                .getOrDefault(safeCtx).takeIf { it > 0 } ?: safeCtx
+            val actualFootprintMb = runCatching { LlamaJniBridge.nativeGetModelMemoryFootprintMb(handle) }
+                .getOrDefault(dynamicEstimatedRam).takeIf { it > 0L } ?: dynamicEstimatedRam
+
+            var finalModel = model
+            if (model.compatibilityStatus != CompatibilityStatus.COMPATIBLE) {
+                val smokeResult = runGenerationSmokeTest(handle, model)
+                if (smokeResult.isFailure) {
+                    val errMsg = smokeResult.exceptionOrNull()?.message ?: "فشل اختبار توليد النص الأولي."
+                    LlamaJniBridge.nativeUnloadModel(handle)
+                    repository.upsertModel(
+                        model.copy(
+                            contextLength = actualCtx,
+                            estimatedRamMb = actualFootprintMb,
+                            compatibilityStatus = CompatibilityStatus.VERIFICATION_FAILED,
+                            compatibilityMessage = "تم تحميل التنسورات لكن فشل توليد النص: $errMsg"
+                        )
+                    )
+                    refreshDeviceMemory()
+                    _runtimeState.update {
+                        it.copy(phase = EnginePhase.ERROR, activeModelId = null, activeModelName = null)
+                    }
+                    return@withLock Result.failure(IllegalStateException(errMsg))
+                }
+                val tps = smokeResult.getOrDefault(0f)
+                finalModel = model.copy(
+                    contextLength = actualCtx,
+                    estimatedRamMb = actualFootprintMb,
+                    compatibilityStatus = CompatibilityStatus.COMPATIBLE,
+                    compatibilityMessage = "تم التحقق عملياً بنجاح (${model.architecture} • ${model.quantizationLabel} • سياق $actualCtx • RAM ~${actualFootprintMb}MB • ${"%.1f".format(tps)} tok/s): نجح تحميل التنسورات وتوليد النص."
+                )
+                repository.upsertModel(finalModel)
+            }
 
             nativeHandle = handle
-            loadedModel = model
-            repository.touchModelUsed(model.id)
+            loadedModel = finalModel
+            repository.touchModelUsed(finalModel.id)
             refreshDeviceMemory()
             _runtimeState.update {
                 it.copy(
                     phase = EnginePhase.READY,
-                    activeModelId = model.id,
-                    activeModelName = model.displayName,
+                    activeModelId = finalModel.id,
+                    activeModelName = finalModel.displayName,
                     activeContextTokens = actualCtx,
                     activeThreads = safeThreads
                 )
             }
             Result.success(Unit)
         }
+    }
+
+    private fun runGenerationSmokeTest(handle: Long, model: ModelEntity): Result<Float> {
+        val formattedPrompt = PromptTemplateAdapter.formatConversation(
+            format = model.detectedTemplate,
+            systemPrompt = "Reply concisely.",
+            messages = listOf(PromptMessage(role = "user", content = "Say OK"))
+        )
+        val stopTokens = PromptTemplateAdapter.stopTokensFor(model.detectedTemplate)
+        val output = StringBuilder()
+        var errorMsg: String? = null
+        var generatedTokens = 0
+        var tps = 0f
+
+        LlamaJniBridge.nativeGenerateCompletion(
+            handle = handle,
+            formattedPrompt = formattedPrompt,
+            stopTokens = stopTokens,
+            temperature = 0.0f,
+            maxTokens = 6,
+            callback = object : TokenStreamCallback {
+                override fun onToken(token: String) {
+                    output.append(token)
+                }
+
+                override fun onCompleted(tokensGenerated: Int, tokensPerSecond: Float) {
+                    generatedTokens = tokensGenerated
+                    tps = tokensPerSecond
+                }
+
+                override fun onError(errorMessage: String) {
+                    errorMsg = errorMessage
+                }
+            }
+        )
+
+        if (!errorMsg.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(errorMsg))
+        }
+        if (generatedTokens <= 0 && output.isBlank()) {
+            return Result.failure(IllegalStateException("لم يولّد النموذج أي رموز نصية صالحة أثناء اختبار التشغيل."))
+        }
+        return Result.success(tps)
     }
 
     suspend fun unloadCurrentModel() = withContext(Dispatchers.IO) {

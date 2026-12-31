@@ -16,18 +16,22 @@ import com.example.core.database.ToolAuditLogEntity
 import com.example.core.database.ToolPermissionPolicyEntity
 import com.example.core.model.AgentStep
 import com.example.core.model.ChatMode
+import com.example.core.model.CompatibilityStatus
 import com.example.core.model.EngineRuntimeState
 import com.example.core.model.MemoryCategory
 import com.example.core.model.MessageRole
+import com.example.core.model.NativeEngineAvailability
 import com.example.core.model.PendingPermissionRequest
 import com.example.core.model.PermissionDecision
 import com.example.core.model.ToolKind
 import com.example.core.model.ToolPermissionMode
 import com.example.di.AppContainer
 import com.example.engine.EngineStreamEvent
+import com.example.engine.GgufInspector
 import com.example.engine.ImportResult
 import com.example.engine.PromptMessage
 import com.example.tools.WorkspaceFileItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,10 +40,13 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -118,6 +125,9 @@ class AgentEnvironmentViewModel(
     private val _importState = MutableStateFlow(ImportProgressUi())
     val importState: StateFlow<ImportProgressUi> = _importState.asStateFlow()
 
+    private val _verifyingModelId = MutableStateFlow<String?>(null)
+    val verifyingModelId: StateFlow<String?> = _verifyingModelId.asStateFlow()
+
     private val _sandboxState = MutableStateFlow(SandboxUiState())
     val sandboxState: StateFlow<SandboxUiState> = _sandboxState.asStateFlow()
 
@@ -132,6 +142,41 @@ class AgentEnvironmentViewModel(
             val sid = repository.ensureDefaultSession(null)
             _activeSessionId.value = sid
             refreshWorkspaceFiles()
+            reinspectLegacyModelsIfNeeded()
+        }
+    }
+
+    private suspend fun reinspectLegacyModelsIfNeeded() {
+        val currentModels = repository.models.first()
+        val currentSettings = settingsStore.settings.first()
+        val targetCtx = currentSettings.contextTokens.coerceIn(512, GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
+        for (model in currentModels) {
+            val file = File(model.localPath)
+            if (!file.exists()) continue
+            val needsReinspect =
+                model.compatibilityStatus == CompatibilityStatus.INCOMPATIBLE_ARCHITECTURE ||
+                    model.contextLength > GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS ||
+                    model.contextLength <= 0
+            if (needsReinspect) {
+                val meta = container.modelImportManager.reinspectLocalFile(file, targetCtx)
+                repository.upsertModel(
+                    model.copy(
+                        displayName = meta.modelName,
+                        architecture = meta.architecture,
+                        quantizationLabel = meta.quantizationLabel,
+                        formatVersion = meta.formatVersion,
+                        tensorCount = meta.tensorCount,
+                        contextLength = meta.contextLength,
+                        embeddingLength = meta.embeddingLength,
+                        blockCount = meta.blockCount,
+                        detectedTemplate = meta.detectedTemplate,
+                        hasEmbeddedChatTemplate = meta.hasEmbeddedChatTemplate,
+                        estimatedRamMb = meta.estimatedRamMb,
+                        compatibilityStatus = meta.compatibilityStatus,
+                        compatibilityMessage = meta.compatibilityMessage
+                    )
+                )
+            }
         }
     }
 
@@ -167,25 +212,55 @@ class AgentEnvironmentViewModel(
     fun importGgufModel(uri: Uri) {
         if (_importState.value.isImporting) return
         viewModelScope.launch {
+            val currentSettings = settings.value
             _importState.value = ImportProgressUi(true, 0, "جاري قراءة ونسخ ملف GGUF...")
-            val result = container.modelImportManager.importFromUri(uri) { copied, total ->
+            val result = container.modelImportManager.importFromUri(
+                uri = uri,
+                targetContextTokens = currentSettings.contextTokens
+            ) { copied, total ->
                 val pct = if (total > 0L) ((copied * 100L) / total).toInt().coerceIn(0, 100) else 0
                 _importState.value = ImportProgressUi(
                     isImporting = true,
                     progressPercent = pct,
-                    statusText = "جاري الاستيراد والتحقق من الترويسة (${copied / (1024 * 1024)} MB)..."
+                    statusText = "جاري الاستيراد وفحص الترويسة والتنسورات (${copied / (1024 * 1024)} MB)..."
                 )
             }
             when (result) {
                 is ImportResult.Success -> {
                     repository.upsertModel(result.model)
                     _importState.value = ImportProgressUi(false, 100, "")
-                    _snackMessages.tryEmit("تم استيراد ${result.model.displayName} (${result.model.architecture} / ${result.model.quantizationLabel}).")
+                    if (runtimeState.value.nativeAvailability == NativeEngineAvailability.AVAILABLE &&
+                        result.model.compatibilityStatus == CompatibilityStatus.PENDING_VERIFICATION
+                    ) {
+                        _snackMessages.tryEmit("تم نسخ ${result.model.displayName}؛ جاري اختبار التحميل وتوليد النص...")
+                        verifyModel(result.model)
+                    } else {
+                        _snackMessages.tryEmit(result.model.compatibilityMessage)
+                    }
                 }
                 is ImportResult.Error -> {
                     _importState.value = ImportProgressUi(false, 0, "")
                     _snackMessages.tryEmit(result.message)
                 }
+            }
+        }
+    }
+
+    fun verifyModel(model: ModelEntity) {
+        if (_verifyingModelId.value != null) return
+        viewModelScope.launch {
+            _verifyingModelId.value = model.id
+            val currentSettings = settings.value
+            val result = engineManager.verifyModelCompatibility(
+                model = model,
+                contextTokens = currentSettings.contextTokens,
+                threadCount = currentSettings.threadCount
+            )
+            _verifyingModelId.value = null
+            result.onSuccess { verified ->
+                _snackMessages.tryEmit("نجح اختبار التحميل والتوليد: ${verified.displayName}")
+            }.onFailure { err ->
+                _snackMessages.tryEmit(err.message ?: "فشل اختبار التوافق.")
             }
         }
     }
@@ -200,7 +275,7 @@ class AgentEnvironmentViewModel(
             )
             result.onSuccess {
                 settingsStore.updateLastActiveModelId(model.id)
-                _snackMessages.tryEmit("تم تشغيل النموذج: ${model.displayName}")
+                _snackMessages.tryEmit("تم تشغيل النموذج والتحقق منه: ${model.displayName}")
             }.onFailure { err ->
                 _snackMessages.tryEmit(err.message ?: "تعذر تشغيل النموذج.")
             }

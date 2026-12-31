@@ -111,6 +111,7 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
     val streamingDraft by viewModel.streamingDraft.collectAsStateWithLifecycle()
     val liveAgentSteps by viewModel.liveAgentSteps.collectAsStateWithLifecycle()
     val importState by viewModel.importState.collectAsStateWithLifecycle()
+    val verifyingModelId by viewModel.verifyingModelId.collectAsStateWithLifecycle()
     val sandboxState by viewModel.sandboxState.collectAsStateWithLifecycle()
     val pendingPermission by viewModel.pendingPermission.collectAsStateWithLifecycle()
 
@@ -231,8 +232,11 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                             ModelsScreen(
                                 models = models,
                                 runtimeState = runtimeState,
+                                configuredContextTokens = settings.contextTokens,
+                                verifyingModelId = verifyingModelId,
                                 importState = importState,
                                 onImportModelUri = viewModel::importGgufModel,
+                                onVerifyModel = viewModel::verifyModel,
                                 onLoadOrSwitchModel = viewModel::loadOrSwitchModel,
                                 onUnloadModel = viewModel::unloadCurrentModel,
                                 onDeleteModel = viewModel::deleteModel,

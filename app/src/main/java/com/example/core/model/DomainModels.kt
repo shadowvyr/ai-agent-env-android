@@ -4,6 +4,8 @@ import kotlinx.serialization.Serializable
 
 enum class CompatibilityStatus {
     COMPATIBLE,
+    PENDING_VERIFICATION,
+    VERIFICATION_FAILED,
     WARNING_HIGH_MEMORY,
     UNSUPPORTED_FORMAT,
     INCOMPATIBLE_ARCHITECTURE,
@@ -32,7 +34,8 @@ data class GgufMetadata(
     val hasEmbeddedChatTemplate: Boolean,
     val estimatedRamMb: Long,
     val compatibilityStatus: CompatibilityStatus,
-    val compatibilityMessage: String
+    val compatibilityMessage: String,
+    val trainedContextLength: Int = contextLength
 )
 
 enum class EnginePhase {
@@ -55,7 +58,7 @@ data class EngineRuntimeState(
     val activeModelName: String? = null,
     val nativeAvailability: NativeEngineAvailability = NativeEngineAvailability.NATIVE_LIBRARY_MISSING,
     val nativeStatusMessage: String = "",
-    val activeContextTokens: Int = 2048,
+    val activeContextTokens: Int = 4096,
     val activeThreads: Int = 4,
     val lastTokensPerSecond: Float = 0f,
     val availableRamMb: Long = 0L,

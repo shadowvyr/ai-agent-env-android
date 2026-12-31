@@ -30,7 +30,7 @@ import java.nio.ByteOrder
 class AgentEnvironmentCoreTest {
 
     @Test
-    fun `gguf inspector parses valid gguf v3 header and detects qwen2 chatml`() {
+    fun `gguf inspector parses valid gguf v3 header and awaits verification before compatibility`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val tempFile = File(context.cacheDir, "test_qwen2_q4_k_m.gguf")
         tempFile.writeBytes(
@@ -38,7 +38,7 @@ class AgentEnvironmentCoreTest {
                 arch = "qwen2",
                 name = "Qwen2.5-1.5B-Instruct",
                 fileType = 15, // Q4_K_M
-                contextLen = 4096,
+                contextLen = 32768,
                 chatTemplate = "<|im_start|>user\n{{content}}<|im_end|>"
             )
         )
@@ -49,9 +49,108 @@ class AgentEnvironmentCoreTest {
         assertEquals("Qwen2.5-1.5B-Instruct", meta.modelName)
         assertEquals("Q4_K_M", meta.quantizationLabel)
         assertEquals(4096, meta.contextLength)
+        assertEquals(32768, meta.trainedContextLength)
         assertEquals(PromptTemplateFormat.CHAT_ML, meta.detectedTemplate)
-        assertEquals(CompatibilityStatus.COMPATIBLE, meta.compatibilityStatus)
+        assertEquals(CompatibilityStatus.PENDING_VERIFICATION, meta.compatibilityStatus)
         tempFile.delete()
+    }
+
+    @Test
+    fun `gguf inspector supports qwen35 with deltanet tensors and caps context to 4096`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempFile = File(context.cacheDir, "test_qwen35_4b_q4_k_m.gguf")
+        val qwen35Tensors = listOf(
+            "token_embd.weight",
+            "output_norm.weight",
+            "blk.0.ssm_conv1d.weight",
+            "blk.0.ssm_dt.bias",
+            "blk.0.ssm_a",
+            "blk.0.ssm_norm.weight",
+            "blk.0.ssm_out.weight",
+            "blk.0.ssm_ba.weight",
+            "blk.0.ffn_down.weight",
+            "blk.3.attn_output.weight",
+            "blk.3.attn_q_norm.weight",
+            "blk.3.attn_k_norm.weight",
+            "blk.3.ffn_down.weight"
+        )
+        tempFile.writeBytes(
+            buildMinimalGgufV3(
+                arch = "qwen35",
+                name = "Qwen3.5-4B",
+                fileType = 15,
+                contextLen = 262144,
+                chatTemplate = "<|im_start|>user\n{{content}}<|im_end|>",
+                tensorNames = qwen35Tensors
+            )
+        )
+
+        val meta = GgufInspector.inspect(context, tempFile)
+        assertEquals("qwen35", meta.architecture)
+        assertEquals("Qwen3.5-4B", meta.modelName)
+        assertEquals(4096, meta.contextLength)
+        assertEquals(262144, meta.trainedContextLength)
+        assertEquals(PromptTemplateFormat.CHAT_ML, meta.detectedTemplate)
+        assertEquals(CompatibilityStatus.PENDING_VERIFICATION, meta.compatibilityStatus)
+        tempFile.delete()
+    }
+
+    @Test
+    fun `gguf inspector rejects qwen35 missing deltanet layer tensors`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempFile = File(context.cacheDir, "test_qwen35_incomplete.gguf")
+        val incompleteTensors = listOf(
+            "token_embd.weight",
+            "output_norm.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.ffn_down.weight"
+        )
+        tempFile.writeBytes(
+            buildMinimalGgufV3(
+                arch = "qwen35",
+                name = "Qwen3.5-Broken",
+                fileType = 15,
+                contextLen = 131072,
+                chatTemplate = "<|im_start|>user\n{{content}}<|im_end|>",
+                tensorNames = incompleteTensors
+            )
+        )
+
+        val meta = GgufInspector.inspect(context, tempFile)
+        assertEquals(CompatibilityStatus.UNSUPPORTED_FORMAT, meta.compatibilityStatus)
+        assertTrue(meta.compatibilityMessage.contains("deltanet"))
+        tempFile.delete()
+    }
+
+    @Test
+    fun `qwen35 memory estimation uses actual context length and hybrid layer count`() {
+        val fileBytes = 2_740L * 1024L * 1024L
+        val ramAt4k = GgufInspector.estimateMemoryMb(
+            fileSizeBytes = fileBytes,
+            architecture = "qwen35",
+            effectiveContextTokens = 4096,
+            blockCount = 32,
+            embeddingLength = 2560,
+            headCount = 16,
+            headCountKv = 4,
+            keyLength = 256,
+            fullAttentionInterval = 4,
+            ssmInnerSize = 4096
+        )
+        val ramAt8k = GgufInspector.estimateMemoryMb(
+            fileSizeBytes = fileBytes,
+            architecture = "qwen35",
+            effectiveContextTokens = 8192,
+            blockCount = 32,
+            embeddingLength = 2560,
+            headCount = 16,
+            headCountKv = 4,
+            keyLength = 256,
+            fullAttentionInterval = 4,
+            ssmInnerSize = 4096
+        )
+        assertTrue("Expected realistic ~3GB RAM at 4K context, was $ramAt4k", ramAt4k in 2900L..3600L)
+        assertTrue("Expected 8K context RAM > 4K context RAM", ramAt8k > ramAt4k && ramAt8k < 4000L)
     }
 
     @Test
@@ -127,7 +226,8 @@ class AgentEnvironmentCoreTest {
         name: String,
         fileType: Int,
         contextLen: Int,
-        chatTemplate: String
+        chatTemplate: String,
+        tensorNames: List<String> = emptyList()
     ): ByteArray {
         val out = ByteArrayOutputStream()
         fun writeU32(v: Int) {
@@ -145,7 +245,7 @@ class AgentEnvironmentCoreTest {
         // Magic "GGUF" = 0x46554747
         writeU32(0x46554747)
         writeU32(3) // version
-        writeU64(0L) // tensor count
+        writeU64(tensorNames.size.toLong())
         writeU64(5L) // kv count
 
         writeStr("general.architecture"); writeU32(8); writeStr(arch)
@@ -153,6 +253,14 @@ class AgentEnvironmentCoreTest {
         writeStr("general.file_type"); writeU32(4); writeU32(fileType)
         writeStr("$arch.context_length"); writeU32(4); writeU32(contextLen)
         writeStr("tokenizer.chat_template"); writeU32(8); writeStr(chatTemplate)
+
+        tensorNames.forEachIndexed { idx, tName ->
+            writeStr(tName)
+            writeU32(1) // n_dims
+            writeU64(16L) // dim[0]
+            writeU32(12) // GGML_TYPE_Q4_K
+            writeU64(idx.toLong() * 64L)
+        }
 
         return out.toByteArray()
     }

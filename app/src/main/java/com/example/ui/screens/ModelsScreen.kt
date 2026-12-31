@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -48,6 +49,7 @@ import com.example.core.model.CompatibilityStatus
 import com.example.core.model.EnginePhase
 import com.example.core.model.EngineRuntimeState
 import com.example.core.model.NativeEngineAvailability
+import com.example.engine.GgufInspector
 import com.example.ui.ImportProgressUi
 import com.example.ui.components.StatusPill
 
@@ -56,8 +58,11 @@ import com.example.ui.components.StatusPill
 fun ModelsScreen(
     models: List<ModelEntity>,
     runtimeState: EngineRuntimeState,
+    configuredContextTokens: Int,
+    verifyingModelId: String?,
     importState: ImportProgressUi,
     onImportModelUri: (Uri) -> Unit,
+    onVerifyModel: (ModelEntity) -> Unit,
     onLoadOrSwitchModel: (ModelEntity) -> Unit,
     onUnloadModel: () -> Unit,
     onDeleteModel: (ModelEntity) -> Unit,
@@ -247,17 +252,30 @@ fun ModelsScreen(
                 val isActive = runtimeState.activeModelId == model.id &&
                     (runtimeState.phase == EnginePhase.READY || runtimeState.phase == EnginePhase.GENERATING)
                 val isLoading = runtimeState.activeModelId == model.id && runtimeState.phase == EnginePhase.LOADING
+                val isVerifying = verifyingModelId == model.id
+                val effectiveCtx = configuredContextTokens.coerceIn(512, GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
+                val liveEstimatedRamMb = GgufInspector.estimateMemoryForModel(model, effectiveCtx)
 
                 val (badgeBg, badgeFg, badgeLabel) = when (model.compatibilityStatus) {
                     CompatibilityStatus.COMPATIBLE -> Triple(
                         MaterialTheme.colorScheme.primaryContainer,
                         MaterialTheme.colorScheme.onPrimaryContainer,
-                        "متوافق"
+                        "متوافق ومختبَر"
+                    )
+                    CompatibilityStatus.PENDING_VERIFICATION -> Triple(
+                        MaterialTheme.colorScheme.secondaryContainer,
+                        MaterialTheme.colorScheme.onSecondaryContainer,
+                        "بانتظار الاختبار"
                     )
                     CompatibilityStatus.WARNING_HIGH_MEMORY -> Triple(
                         MaterialTheme.colorScheme.tertiaryContainer,
                         MaterialTheme.colorScheme.onTertiaryContainer,
                         "ذاكرة مرتفعة"
+                    )
+                    CompatibilityStatus.VERIFICATION_FAILED -> Triple(
+                        MaterialTheme.colorScheme.errorContainer,
+                        MaterialTheme.colorScheme.onErrorContainer,
+                        "فشل الاختبار"
                     )
                     else -> Triple(
                         MaterialTheme.colorScheme.errorContainer,
@@ -319,12 +337,12 @@ fun ModelsScreen(
                                 contentColor = MaterialTheme.colorScheme.secondary
                             )
                             StatusPill(
-                                text = "السياق: ${model.contextLength}",
+                                text = "السياق الفعلي: $effectiveCtx",
                                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
                                 contentColor = MaterialTheme.colorScheme.onSurface
                             )
                             StatusPill(
-                                text = "RAM المقدرة: ~${model.estimatedRamMb}MB",
+                                text = "RAM المقدرة: ~${liveEstimatedRamMb}MB",
                                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
                                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -336,10 +354,14 @@ fun ModelsScreen(
                         }
 
                         Text(
-                            text = model.compatibilityMessage,
+                            text = if (isVerifying) "جاري اختبار تحميل التنسورات وتوليد النص عبر llama.cpp..." else model.compatibilityMessage,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+
+                        if (isVerifying) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -360,7 +382,7 @@ fun ModelsScreen(
                             } else {
                                 Button(
                                     onClick = { onLoadOrSwitchModel(model) },
-                                    enabled = !isLoading,
+                                    enabled = !isLoading && !isVerifying,
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("load_model_button_${model.id}")
@@ -370,14 +392,28 @@ fun ModelsScreen(
                                     Text(
                                         when {
                                             isLoading -> "جاري التحميل..."
+                                            isVerifying -> "جاري الاختبار..."
                                             runtimeState.activeModelId != null -> "تبديل وتشغيل"
                                             else -> "تشغيل النموذج"
                                         }
                                     )
                                 }
+                                OutlinedButton(
+                                    onClick = { onVerifyModel(model) },
+                                    enabled = !isLoading && !isVerifying &&
+                                        model.compatibilityStatus != CompatibilityStatus.INCOMPATIBLE_ARCHITECTURE &&
+                                        model.compatibilityStatus != CompatibilityStatus.UNSUPPORTED_FORMAT &&
+                                        model.compatibilityStatus != CompatibilityStatus.MISSING_FILE,
+                                    modifier = Modifier.testTag("verify_model_button_${model.id}")
+                                ) {
+                                    Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("اختبار")
+                                }
                             }
                             IconButton(
                                 onClick = { onDeleteModel(model) },
+                                enabled = !isVerifying,
                                 modifier = Modifier.testTag("delete_model_button_${model.id}")
                             ) {
                                 Icon(

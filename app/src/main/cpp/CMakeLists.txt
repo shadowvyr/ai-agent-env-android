@@ -4,25 +4,69 @@ project("llama_android")
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Pinned upstream ggml-org/llama.cpp revision with full Qwen3.5 (qwen35/qwen35moe + Gated DeltaNet) support
+set(LLAMA_CPP_COMMIT "2698071151b050402ec2af3096b1c3669271e95a")
+set(LLAMA_CPP_SHORT_REV "2698071")
+
 set(LOCAL_LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp")
 set(FETCHED_LLAMA_DIR "${CMAKE_CURRENT_BINARY_DIR}/llama_src")
+set(FETCHED_REV_FILE "${FETCHED_LLAMA_DIR}/.llama_rev")
 
 if(EXISTS "${LOCAL_LLAMA_DIR}/CMakeLists.txt")
     set(LLAMA_CPP_DIR "${LOCAL_LLAMA_DIR}")
 else()
-    if(NOT EXISTS "${FETCHED_LLAMA_DIR}/CMakeLists.txt")
+    set(NEED_FETCH TRUE)
+    if(EXISTS "${FETCHED_LLAMA_DIR}/CMakeLists.txt" AND EXISTS "${FETCHED_REV_FILE}")
+        file(READ "${FETCHED_REV_FILE}" CURRENT_FETCHED_REV)
+        string(STRIP "${CURRENT_FETCHED_REV}" CURRENT_FETCHED_REV)
+        if(CURRENT_FETCHED_REV STREQUAL "${LLAMA_CPP_COMMIT}")
+            set(NEED_FETCH FALSE)
+        endif()
+    endif()
+
+    if(NEED_FETCH)
         find_package(Git REQUIRED)
-        message(STATUS "Fetching upstream llama.cpp into ${FETCHED_LLAMA_DIR}...")
+        message(STATUS "Fetching upstream llama.cpp (${LLAMA_CPP_SHORT_REV}) into ${FETCHED_LLAMA_DIR}...")
         file(REMOVE_RECURSE "${FETCHED_LLAMA_DIR}")
+        file(MAKE_DIRECTORY "${FETCHED_LLAMA_DIR}")
         execute_process(
-            COMMAND "${GIT_EXECUTABLE}" clone --depth 1 https://github.com/ggml-org/llama.cpp.git "${FETCHED_LLAMA_DIR}"
-            RESULT_VARIABLE LLAMA_CLONE_RES
+            COMMAND "${GIT_EXECUTABLE}" init
+            WORKING_DIRECTORY "${FETCHED_LLAMA_DIR}"
+            RESULT_VARIABLE GIT_INIT_RES
         )
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" remote add origin https://github.com/ggml-org/llama.cpp.git
+            WORKING_DIRECTORY "${FETCHED_LLAMA_DIR}"
+            RESULT_VARIABLE GIT_REMOTE_RES
+        )
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" fetch --depth 1 origin "${LLAMA_CPP_COMMIT}"
+            WORKING_DIRECTORY "${FETCHED_LLAMA_DIR}"
+            RESULT_VARIABLE GIT_FETCH_RES
+        )
+        if(GIT_FETCH_RES EQUAL 0)
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" checkout --detach FETCH_HEAD
+                WORKING_DIRECTORY "${FETCHED_LLAMA_DIR}"
+                RESULT_VARIABLE LLAMA_CLONE_RES
+            )
+        else()
+            file(REMOVE_RECURSE "${FETCHED_LLAMA_DIR}")
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" clone --depth 1 https://github.com/ggml-org/llama.cpp.git "${FETCHED_LLAMA_DIR}"
+                RESULT_VARIABLE LLAMA_CLONE_RES
+            )
+        endif()
         if(NOT LLAMA_CLONE_RES EQUAL 0 OR NOT EXISTS "${FETCHED_LLAMA_DIR}/CMakeLists.txt")
             message(FATAL_ERROR "Failed to fetch llama.cpp source into ${FETCHED_LLAMA_DIR}. Check network access or place llama.cpp at ${LOCAL_LLAMA_DIR}.")
         endif()
+        file(WRITE "${FETCHED_REV_FILE}" "${LLAMA_CPP_COMMIT}")
     endif()
     set(LLAMA_CPP_DIR "${FETCHED_LLAMA_DIR}")
+endif()
+
+if(NOT EXISTS "${LLAMA_CPP_DIR}/src/models/qwen35.cpp" OR NOT EXISTS "${LLAMA_CPP_DIR}/src/models/qwen35moe.cpp")
+    message(FATAL_ERROR "llama.cpp at ${LLAMA_CPP_DIR} does not contain Qwen3.5 (qwen35 / qwen35moe) model implementations. Please update llama.cpp to ${LLAMA_CPP_COMMIT} or later.")
 endif()
 
 # Build static ggml/llama libraries into a single self-contained libllama_android.so
@@ -52,7 +96,12 @@ add_library(llama_android SHARED
 target_include_directories(llama_android
     PRIVATE
     "${LLAMA_CPP_DIR}/include"
+    "${LLAMA_CPP_DIR}/src"
     "${LLAMA_CPP_DIR}/ggml/include"
+)
+
+target_compile_definitions(llama_android PRIVATE
+    LLAMA_ANDROID_REV="${LLAMA_CPP_SHORT_REV}"
 )
 
 target_compile_options(llama_android PRIVATE -O3 -fexceptions)

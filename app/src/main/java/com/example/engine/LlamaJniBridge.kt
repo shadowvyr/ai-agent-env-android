@@ -35,8 +35,19 @@ object LlamaJniBridge {
         statusDescription = detail
     }
 
+    fun isArchitectureSupportedInNative(architecture: String): Boolean? {
+        if (availability != NativeEngineAvailability.AVAILABLE) return null
+        return runCatching { nativeIsArchitectureSupported(architecture) }.getOrNull()
+    }
+
     @JvmStatic
     external fun nativeBackendInfo(): String
+
+    @JvmStatic
+    external fun nativeIsArchitectureSupported(architecture: String): Boolean
+
+    @JvmStatic
+    external fun nativeGetSupportedArchitectures(): Array<String>
 
     @JvmStatic
     external fun nativeGetLastError(): String
@@ -51,6 +62,9 @@ object LlamaJniBridge {
 
     @JvmStatic
     external fun nativeGetContextLength(handle: Long): Int
+
+    @JvmStatic
+    external fun nativeGetModelMemoryFootprintMb(handle: Long): Long
 
     @JvmStatic
     external fun nativeGenerateCompletion(

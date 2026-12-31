@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.map
 private val Context.agentSettingsDataStore by preferencesDataStore(name = "agent_environment_settings")
 
 data class EngineSettings(
-    val contextTokens: Int = 2048,
+    val contextTokens: Int = 4096,
     val threadCount: Int = 4,
     val temperature: Float = 0.4f,
     val maxAgentSteps: Int = 6,
@@ -35,7 +35,7 @@ class SettingsPreferencesStore(private val context: Context) {
 
     val settings: Flow<EngineSettings> = context.agentSettingsDataStore.data.map { prefs ->
         EngineSettings(
-            contextTokens = prefs[Keys.CONTEXT_TOKENS] ?: 2048,
+            contextTokens = (prefs[Keys.CONTEXT_TOKENS] ?: 4096).coerceIn(512, 8192),
             threadCount = prefs[Keys.THREAD_COUNT] ?: 4,
             temperature = prefs[Keys.TEMPERATURE] ?: 0.4f,
             maxAgentSteps = prefs[Keys.MAX_AGENT_STEPS] ?: 6,

@@ -80,13 +80,18 @@ jobs:
 
       - name: Ensure llama.cpp source tree exists
         run: |
-          if [ ! -f "app/src/main/cpp/llama.cpp/CMakeLists.txt" ]; then
-            echo "::notice::app/src/main/cpp/llama.cpp not found in checkout; cloning upstream llama.cpp..."
+          LLAMA_COMMIT="2698071151b050402ec2af3096b1c3669271e95a"
+          if [ ! -f "app/src/main/cpp/llama.cpp/src/models/qwen35.cpp" ]; then
+            echo "::notice::Fetching pinned llama.cpp ($LLAMA_COMMIT) with Qwen3.5 (qwen35) support..."
             rm -rf app/src/main/cpp/llama.cpp
-            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+            mkdir -p app/src/main/cpp/llama.cpp
+            git -C app/src/main/cpp/llama.cpp init
+            git -C app/src/main/cpp/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
+            git -C app/src/main/cpp/llama.cpp fetch --depth 1 origin "$LLAMA_COMMIT"
+            git -C app/src/main/cpp/llama.cpp checkout --detach FETCH_HEAD
             rm -rf app/src/main/cpp/llama.cpp/.git
           fi
-          ls -la app/src/main/cpp/CMakeLists.txt app/src/main/cpp/llama_android_jni.cpp app/src/main/cpp/llama.cpp/CMakeLists.txt
+          ls -la app/src/main/cpp/CMakeLists.txt app/src/main/cpp/llama_android_jni.cpp app/src/main/cpp/llama.cpp/CMakeLists.txt app/src/main/cpp/llama.cpp/src/models/qwen35.cpp
 
       - name: Build Debug APK (Kotlin + CMake NDK arm64-v8a + Chaquopy)
         run: ./gradlew :app:assembleDebug --stacktrace --console=plain

@@ -21,8 +21,16 @@ class ModelImportManager(private val context: Context) {
     private val modelsDir: File
         get() = File(context.filesDir, "models").apply { mkdirs() }
 
+    suspend fun reinspectLocalFile(
+        file: File,
+        targetContextTokens: Int
+    ) = withContext(Dispatchers.IO) {
+        GgufInspector.inspect(context, file, targetContextTokens)
+    }
+
     suspend fun importFromUri(
         uri: Uri,
+        targetContextTokens: Int = GgufInspector.DEFAULT_EFFECTIVE_CONTEXT_TOKENS,
         onProgress: (copiedBytes: Long, totalBytes: Long) -> Unit
     ): ImportResult = withContext(Dispatchers.IO) {
         val (displayFileName, expectedSize) = resolveFileMeta(uri)
@@ -53,7 +61,7 @@ class ModelImportManager(private val context: Context) {
                 }
             } ?: return@withContext ImportResult.Error("تعذر فتح ملف النموذج المحدد من النظام.")
 
-            val metadata = GgufInspector.inspect(context, destFile)
+            val metadata = GgufInspector.inspect(context, destFile, targetContextTokens)
             if (metadata.compatibilityStatus == CompatibilityStatus.UNSUPPORTED_FORMAT ||
                 metadata.compatibilityStatus == CompatibilityStatus.MISSING_FILE
             ) {
