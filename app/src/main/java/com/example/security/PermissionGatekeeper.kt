@@ -34,10 +34,14 @@ class PermissionGatekeeper(
             ToolKind.MEMORY_SAVE -> ToolRiskLevel.LOW
             ToolKind.FILE_WRITE,
             ToolKind.PROJECT_MANAGE,
-            ToolKind.TEST_RUN -> ToolRiskLevel.MEDIUM
+            ToolKind.TEST_RUN,
+            ToolKind.WEB_SEARCH,
+            ToolKind.WEB_FETCH,
+            ToolKind.WEBVIEW_FETCH -> ToolRiskLevel.MEDIUM
             ToolKind.FILE_DELETE,
             ToolKind.SHELL_EXEC,
-            ToolKind.PYTHON_EXEC -> ToolRiskLevel.HIGH
+            ToolKind.PYTHON_EXEC,
+            ToolKind.FILE_DOWNLOAD -> ToolRiskLevel.HIGH
         }
     }
 
@@ -76,6 +80,44 @@ class PermissionGatekeeper(
                     sessionAllowCache.add(toolKind)
                 }
                 decision
+            } finally {
+                activeDeferred = null
+                _pendingRequest.value = null
+            }
+        }
+    }
+
+    /**
+     * Always asks the user explicitly (bypasses ALLOW_ALWAYS and session cache).
+     * Used after reading external website content before deletion or outbound data transmission.
+     */
+    suspend fun requestForcedApproval(
+        toolKind: ToolKind,
+        actionTitle: String,
+        actionSummary: String,
+        rawPayload: String,
+        reason: String
+    ): PermissionDecision {
+        val policyMode = repository.getToolPermissionMode(toolKind)
+        if (policyMode == ToolPermissionMode.DENY_ALWAYS) {
+            return PermissionDecision.DENY
+        }
+        return requestMutex.withLock {
+            val deferred = CompletableDeferred<PermissionDecision>()
+            activeDeferred = deferred
+            _pendingRequest.value = PendingPermissionRequest(
+                requestId = UUID.randomUUID().toString(),
+                toolKind = toolKind,
+                riskLevel = ToolRiskLevel.HIGH,
+                actionTitle = actionTitle,
+                actionSummary = actionSummary,
+                rawPayload = rawPayload,
+                forcedApprovalReason = reason
+            )
+            try {
+                // Never cache forced post-web-read approvals for the session
+                val decision = deferred.await()
+                if (decision == PermissionDecision.ALLOW_FOR_SESSION) PermissionDecision.ALLOW_ONCE else decision
             } finally {
                 activeDeferred = null
                 _pendingRequest.value = null

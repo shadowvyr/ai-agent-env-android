@@ -125,7 +125,11 @@ enum class ToolKind(val toolId: String, val arabicName: String) {
     MEMORY_SEARCH("memory_search", "بحث في الذاكرة"),
     PROJECT_SEARCH("project_search", "بحث داخل المشروع"),
     TEST_RUN("test_run", "تشغيل الاختبارات"),
-    PROJECT_MANAGE("project_manage", "إدارة المشاريع")
+    PROJECT_MANAGE("project_manage", "إدارة المشاريع"),
+    WEB_SEARCH("web_search", "بحث في الويب"),
+    WEB_FETCH("fetch_url", "جلب نص صفحة"),
+    FILE_DOWNLOAD("download_file", "تنزيل ملف"),
+    WEBVIEW_FETCH("webview_fetch", "فتح صفحة بـ JavaScript")
 }
 
 enum class PermissionDecision(val arabicLabel: String) {
@@ -141,6 +145,7 @@ data class PendingPermissionRequest(
     val actionTitle: String,
     val actionSummary: String,
     val rawPayload: String,
+    val forcedApprovalReason: String? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -157,6 +162,7 @@ enum class AgentRunStatus(val arabicLabel: String) {
     PLANNING("جاري التخطيط"),
     WAITING_APPROVAL("بانتظار موافقة المستخدم"),
     EXECUTING_TOOL("تنفيذ أداة"),
+    PAUSED("متوقف مؤقتاً"),
     COMPLETED("مكتمل"),
     FAILED("تعذّر الإكمال"),
     CANCELLED("تم الإلغاء")
@@ -169,6 +175,7 @@ enum class AgentStage(val arabicLabel: String) {
     EXECUTING_TOOL("تنفيذ الأداة"),
     OBSERVING("قراءة النتيجة"),
     RECOVERING("اكتشاف الخطأ وإعادة المحاولة"),
+    PAUSED("متوقف مؤقتاً"),
     VERIFYING("التحقق من اكتمال المهمة"),
     FINALIZING("إعداد التقرير النهائي")
 }
@@ -201,8 +208,23 @@ data class AgentLiveTelemetry(
     val retryCount: Int = 0,
     val completedStepsCount: Int = 0,
     val totalStepsCount: Int = 0,
+    val currentStepIndex: Int = 0,
+    val maxSteps: Int = 20,
     val progressFraction: Float = 0f,
-    val verifiedCompleted: Boolean = false
+    val verifiedCompleted: Boolean = false,
+    val isPaused: Boolean = false
+)
+
+data class AgentTaskNotificationState(
+    val runId: String,
+    val goal: String,
+    val currentStep: Int,
+    val maxSteps: Int,
+    val progressPercent: Int,
+    val statusLabel: String,
+    val activeToolName: String? = null,
+    val isPaused: Boolean = false,
+    val isActive: Boolean = true
 )
 
 data class AgentStep(

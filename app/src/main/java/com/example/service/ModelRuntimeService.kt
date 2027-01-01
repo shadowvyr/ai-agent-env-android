@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import com.example.AiAgentApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.core.model.AgentTaskNotificationState
 import com.example.core.model.EnginePhase
 import com.example.core.model.EngineRuntimeState
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +22,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class ModelRuntimeService : Service() {
@@ -36,29 +38,47 @@ class ModelRuntimeService : Service() {
         super.onCreate()
         ensureNotificationChannel()
         appContainer.engineManager.setForegroundServiceActive(true)
-        startForegroundSafely(buildNotification(appContainer.engineManager.runtimeState.value))
+        startForegroundSafely(
+            buildNotification(
+                appContainer.engineManager.runtimeState.value,
+                appContainer.engineManager.taskNotificationState.value
+            )
+        )
 
         stateCollectorJob = serviceScope.launch {
-            appContainer.engineManager.runtimeState.collectLatest { state ->
-                val shouldStayActive = state.phase == EnginePhase.LOADING ||
-                    state.phase == EnginePhase.READY ||
-                    state.phase == EnginePhase.GENERATING ||
-                    state.phase == EnginePhase.UNLOADING
+            combine(
+                appContainer.engineManager.runtimeState,
+                appContainer.engineManager.taskNotificationState
+            ) { runtime, task -> runtime to task }
+                .collectLatest { (state, taskState) ->
+                    val modelActive = (state.phase == EnginePhase.LOADING ||
+                        state.phase == EnginePhase.READY ||
+                        state.phase == EnginePhase.GENERATING ||
+                        state.phase == EnginePhase.UNLOADING) && state.activeModelId != null
+                    val taskActive = taskState?.isActive == true
 
-                if (shouldStayActive && state.activeModelId != null) {
-                    val manager = getSystemService(NotificationManager::class.java)
-                    manager?.notify(NOTIFICATION_ID, buildNotification(state))
-                } else {
-                    stopServiceGracefully()
+                    if (modelActive || taskActive) {
+                        val manager = getSystemService(NotificationManager::class.java)
+                        manager?.notify(NOTIFICATION_ID, buildNotification(state, taskState))
+                    } else {
+                        stopServiceGracefully()
+                    }
                 }
-            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_PAUSE_TASK -> {
+                appContainer.agentOrchestrator.requestPauseActiveTask()
+                val runtime = appContainer.engineManager.runtimeState.value
+                val task = appContainer.engineManager.taskNotificationState.value
+                val manager = getSystemService(NotificationManager::class.java)
+                manager?.notify(NOTIFICATION_ID, buildNotification(runtime, task))
+            }
             ACTION_STOP_AND_UNLOAD -> {
                 serviceScope.launch {
+                    appContainer.engineManager.clearTaskNotificationState()
                     appContainer.engineManager.abortActiveGeneration()
                     appContainer.engineManager.unloadCurrentModel(
                         noticeMessage = "تم إيقاف النموذج وتحرير الذاكرة من إشعار التشغيل."
@@ -68,7 +88,8 @@ class ModelRuntimeService : Service() {
             }
             else -> {
                 val state = appContainer.engineManager.runtimeState.value
-                startForegroundSafely(buildNotification(state))
+                val taskState = appContainer.engineManager.taskNotificationState.value
+                startForegroundSafely(buildNotification(state, taskState))
             }
         }
         return START_NOT_STICKY
@@ -78,11 +99,10 @@ class ModelRuntimeService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val state = appContainer.engineManager.runtimeState.value
-        if (state.phase != EnginePhase.GENERATING) {
-            // Keep service alive only if actively generating or ready if user didn't stop it;
-            // notification provides instant one-tap unload anytime.
+        val taskState = appContainer.engineManager.taskNotificationState.value
+        if (state.phase != EnginePhase.GENERATING || taskState?.isActive == true) {
             val manager = getSystemService(NotificationManager::class.java)
-            manager?.notify(NOTIFICATION_ID, buildNotification(state))
+            manager?.notify(NOTIFICATION_ID, buildNotification(state, taskState))
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -118,10 +138,10 @@ class ModelRuntimeService : Service() {
             if (manager.getNotificationChannel(CHANNEL_ID) == null) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "تشغيل النموذج المحلي",
+                    "تشغيل النموذج ومهام الوكيل",
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
-                    description = "إشعار دائم يعرض حالة نموذج الذكاء الاصطناعي المحلي واستهلاك الذاكرة ويتيح إيقافه فوراً."
+                    description = "إشعار دائم يعرض تقدم مهام الوكيل الطويلة وحالة النموذج المحلي واستهلاك الذاكرة."
                     setShowBadge(false)
                 }
                 manager.createNotificationChannel(channel)
@@ -129,7 +149,10 @@ class ModelRuntimeService : Service() {
         }
     }
 
-    private fun buildNotification(state: EngineRuntimeState): Notification {
+    internal fun buildNotification(
+        state: EngineRuntimeState,
+        taskState: AgentTaskNotificationState? = null
+    ): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -150,6 +173,51 @@ class ModelRuntimeService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(contentPendingIntent)
+
+        if (taskState != null && taskState.isActive) {
+            val pauseIntent = Intent(this, ModelRuntimeService::class.java).apply {
+                action = ACTION_PAUSE_TASK
+            }
+            val pausePendingIntent = PendingIntent.getService(
+                this,
+                102,
+                pauseIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val stepText = "الخطوة ${taskState.currentStep}/${taskState.maxSteps}"
+            val toolSuffix = taskState.activeToolName?.let { " • $it" }.orEmpty()
+            val title = "تنفيذ مهمة الوكيل ($stepText • ${taskState.progressPercent}%)"
+            val text = "${taskState.statusLabel}$toolSuffix — ${taskState.goal.take(56)}"
+
+            builder
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setProgress(100, taskState.progressPercent.coerceIn(0, 100), taskState.currentStep <= 0)
+
+            if (!taskState.isPaused) {
+                builder.addAction(
+                    android.R.drawable.ic_media_pause,
+                    "إيقاف مؤقت",
+                    pausePendingIntent
+                )
+            }
+            builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "إيقاف النموذج",
+                stopPendingIntent
+            )
+            return builder.build()
+        }
+
         val modelTitle = state.activeModelName ?: "المساعد المحلي (GGUF)"
         val phaseLabel = when (state.phase) {
             EnginePhase.LOADING -> "جاري تحميل النموذج في الذاكرة..."
@@ -166,15 +234,10 @@ class ModelRuntimeService : Service() {
         }
         val ramDetail = if (state.processRamMb > 0L) " • RAM: ${state.processRamMb} MB" else ""
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+        return builder
             .setContentTitle(modelTitle)
             .setContentText("$phaseLabel$ramDetail")
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setContentIntent(contentPendingIntent)
+            .setProgress(0, 0, false)
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 "إيقاف وتحرير الذاكرة",
@@ -187,5 +250,7 @@ class ModelRuntimeService : Service() {
         const val CHANNEL_ID = "local_model_runtime_channel"
         const val NOTIFICATION_ID = 4201
         const val ACTION_STOP_AND_UNLOAD = "com.example.action.STOP_AND_UNLOAD_MODEL"
+        const val ACTION_PAUSE_TASK = "com.example.action.PAUSE_AGENT_TASK"
+        const val ACTION_UPDATE_TASK_PROGRESS = "com.example.action.UPDATE_TASK_PROGRESS"
     }
 }

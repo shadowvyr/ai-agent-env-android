@@ -16,3 +16,12 @@ object MemoryRoute
 
 @Serializable
 object SecurityRoute
+
+@Serializable
+object BenchmarkRoute
+
+@Serializable
+object SkillsRoute
+
+@Serializable
+object AgentEvalRoute

@@ -4,10 +4,9 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,28 +28,36 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PauseCircleOutline
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -72,10 +79,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
@@ -85,6 +89,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.core.database.AgentTaskRunEntity
 import com.example.core.database.ChatMessageEntity
 import com.example.core.model.AgentLiveTelemetry
 import com.example.core.model.AgentStep
@@ -92,6 +97,8 @@ import com.example.core.model.EngineRuntimeState
 import com.example.core.model.MessageRole
 import com.example.core.model.WorkspaceAttachment
 import com.example.engine.ThinkTagStreamFilter
+import com.example.skills.SkillDefinition
+import com.example.skills.SkillExecutionCardData
 import com.example.tools.ProjectSummary
 import com.example.ui.PreviewedFileState
 import com.example.ui.components.AgentActivityBottomSheet
@@ -99,6 +106,8 @@ import com.example.ui.components.AgentActivityTriggerBar
 import com.example.ui.components.FilePreviewBottomSheet
 import com.example.ui.components.FormattedAssistantMessage
 import com.example.ui.components.ProducedFilesCard
+import com.example.ui.components.SkillExecutionResultCard
+import com.example.ui.components.SkillsPickerBottomSheet
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -120,6 +129,7 @@ fun WorkspaceScreen(
     streamingDraft: String,
     isModelThinking: Boolean,
     isBusy: Boolean,
+    isBenchmarkRunning: Boolean = false,
     resolveWorkspaceFile: (String) -> File,
     onAttachUri: (Uri, Boolean) -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -133,23 +143,32 @@ fun WorkspaceScreen(
     onClearChat: () -> Unit,
     onSendPrompt: (String) -> Unit,
     onStopExecution: () -> Unit,
+    onPauseExecution: () -> Unit = {},
+    onResumePausedTask: (String) -> Unit = {},
+    pausedTask: AgentTaskRunEntity? = null,
     onNavigateToModels: () -> Unit,
     onNavigateToTools: () -> Unit,
+    onNavigateToBenchmark: () -> Unit = {},
+    skills: List<SkillDefinition> = emptyList(),
+    selectedSkillId: String? = null,
+    onSelectSkill: (String?) -> Unit = {},
+    onNavigateToSkills: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var inputText by rememberSaveable { mutableStateOf("") }
     var showProjectPicker by rememberSaveable { mutableStateOf(false) }
-    var showAttachMenu by remember { mutableStateOf(false) }
+    var showPlusMenu by remember { mutableStateOf(false) }
     var showActivitySheet by rememberSaveable { mutableStateOf(false) }
+    var showSkillsPicker by rememberSaveable { mutableStateOf(false) }
+    val selectedSkill = remember(skills, selectedSkillId) {
+        skills.firstOrNull { it.id == selectedSkillId && it.enabled }
+    }
 
     val listState = rememberLazyListState()
     val visibleMessages = remember(messages) {
         messages.filter { it.role != MessageRole.TOOL }
     }
 
-    // Smooth auto-follow: only scroll while the user is pinned to the bottom.
-    // Remember the last message count so we can jump instantly on new messages,
-    // and nudge by a small amount while streaming instead of hard-jumping.
     var lastMessageCount by remember { mutableStateOf(0) }
     var pinnedToBottom by remember { mutableStateOf(true) }
 
@@ -167,10 +186,8 @@ fun WorkspaceScreen(
 
     val showStreamingBlock = isBusy || streamingDraft.isNotEmpty() || isModelThinking
     val hasRealTelemetry = agentTelemetry != null &&
-        (agentTelemetry.planSteps.isNotEmpty() || liveAgentSteps.isNotEmpty())
+        (agentTelemetry.planSteps.isNotEmpty() || liveAgentSteps.isNotEmpty() || agentTelemetry.isPaused)
 
-    // Track whether the user is at (or near) the bottom; stop auto-scrolling
-    // as soon as they scroll up to read earlier messages.
     LaunchedEffect(listState) {
         snapshotFlow {
             val info = listState.layoutInfo
@@ -180,8 +197,6 @@ fun WorkspaceScreen(
                 lastVisible >= total - 1
             }
         }.collect { atBottom ->
-            // Only update while a scroll is in progress or streaming is active
-            // to avoid fighting the programmatic scroll below.
             if (listState.isScrollInProgress || isBusy) {
                 pinnedToBottom = atBottom
             }
@@ -198,8 +213,6 @@ fun WorkspaceScreen(
         }
     }
 
-    // While streaming, gently nudge toward the bottom every 120ms instead of
-    // a hard scrollToItem jump on every token batch.
     LaunchedEffect(isBusy, streamingDraft.length) {
         if (!isBusy || !pinnedToBottom) return@LaunchedEffect
         delay(120L)
@@ -216,57 +229,8 @@ fun WorkspaceScreen(
             // IME inset is consumed exactly once (see MainActivity): the Scaffold
             // already consumed safeDrawing, so this only adds the keyboard height.
             .imePadding()
-            .padding(horizontal = 14.dp)
+            .padding(horizontal = 18.dp)
     ) {
-        // Live model status strip (Edge Gallery style): loaded model, tok/s,
-        // GPU/CPU and RAM at a glance. Nothing auto-starts; loading is manual
-        // from the Models screen.
-        if (runtimeState.activeModelName != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp, bottom = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary)
-                )
-                Text(
-                    text = runtimeState.activeModelName ?: "",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                Text(
-                    text = buildList {
-                        if (runtimeState.lastTokensPerSecond > 0f) {
-                            add("${"%.1f".format(runtimeState.lastTokensPerSecond)} tok/s")
-                        }
-                        add(
-                            when {
-                                runtimeState.gpuAccelerationActive ->
-                                    "GPU • ${runtimeState.activeGpuLayers} طبقة"
-                                runtimeState.supportsGpuOffload -> "GPU متاح"
-                                else -> "CPU"
-                            }
-                        )
-                        if (runtimeState.processRamMb > 0L) {
-                            add("${runtimeState.processRamMb} MB RAM")
-                        }
-                    }.joinToString(" • "),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        // Conversation or Clean Zero-State Home
         Box(modifier = Modifier.weight(1f)) {
             if (visibleMessages.isEmpty() && !hasRealTelemetry && !showStreamingBlock) {
                 AgentEmptyHome(
@@ -279,8 +243,8 @@ fun WorkspaceScreen(
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                    contentPadding = PaddingValues(top = 10.dp, bottom = 16.dp)
+                    verticalArrangement = Arrangement.spacedBy(24.dp),
+                    contentPadding = PaddingValues(top = 12.dp, bottom = 20.dp)
                 ) {
                     items(visibleMessages, key = { it.id }) { msg ->
                         EditorialMessageItem(
@@ -292,10 +256,13 @@ fun WorkspaceScreen(
 
                     if (hasRealTelemetry && agentTelemetry != null) {
                         item(key = "live_agent_activity_${agentTelemetry.runId}") {
+                            val resumeTargetId = agentTelemetry.runId ?: pausedTask?.id
                             AgentActivityTriggerBar(
                                 telemetry = agentTelemetry,
                                 isBusy = isBusy,
-                                onOpenActivityPanel = { showActivitySheet = true }
+                                onOpenActivityPanel = { showActivitySheet = true },
+                                onPause = onPauseExecution,
+                                onResume = resumeTargetId?.let { id -> { onResumePausedTask(id) } }
                             )
                         }
                     }
@@ -312,23 +279,106 @@ fun WorkspaceScreen(
             }
         }
 
-        // Floating ChatGPT / Claude / Manus Composer
+        if (isBenchmarkRunning) {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .testTag("chat_blocked_benchmark_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "قياس أداء النموذج قيد التشغيل — المحادثة معطّلة مؤقتاً.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onNavigateToBenchmark) {
+                        Text("القياس")
+                    }
+                }
+            }
+        }
+
+        if (!isBusy && pausedTask != null && !isBenchmarkRunning) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .testTag("paused_task_resume_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PauseCircleOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "مهمة متوقفة مؤقتاً (${pausedTask.currentStepIndex}/${pausedTask.maxSteps} • ${pausedTask.progressPercent}%)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = pausedTask.goal,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = { onResumePausedTask(pausedTask.id) },
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("resume_paused_banner_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("استئناف")
+                    }
+                }
+            }
+        }
+
+        // Large rounded pill composer (surface #F0EEE8 / #242424, borderless, + menu + Send/Stop)
         Surface(
             color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(24.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.75f)),
-            tonalElevation = 2.dp,
+            shape = RoundedCornerShape(28.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 6.dp, bottom = 10.dp)
+                .padding(top = 8.dp, bottom = 12.dp)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                if (pendingAttachments.isNotEmpty()) {
+                if (selectedSkill != null || activeProject.isNotBlank() || pendingAttachments.isNotEmpty()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -337,6 +387,79 @@ fun WorkspaceScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (selectedSkill != null) {
+                            Surface(
+                                onClick = { showSkillsPicker = true },
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("active_selected_skill_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Extension,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = selectedSkill.displayName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    IconButton(
+                                        onClick = { onSelectSkill(null) },
+                                        modifier = Modifier.testTag("clear_selected_skill_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "إلغاء اختيار المهارة",
+                                            modifier = Modifier.size(15.dp),
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (activeProject.isNotBlank()) {
+                            Surface(
+                                onClick = { showProjectPicker = true },
+                                color = MaterialTheme.colorScheme.background,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("composer_project_chip")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.FolderOpen,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = activeProject,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
                         pendingAttachments.forEach { att ->
                             PendingAttachmentChip(
                                 attachment = att,
@@ -350,9 +473,14 @@ fun WorkspaceScreen(
                 TextField(
                     value = inputText,
                     onValueChange = { inputText = it },
+                    enabled = !isBenchmarkRunning,
                     placeholder = {
                         Text(
-                            text = "اسأل أو كلّف الوكيل بمهمة...",
+                            text = if (isBenchmarkRunning) {
+                                "المحادثة معطّلة أثناء قياس الأداء..."
+                            } else {
+                                "اسأل أو اكتب مهمتك..."
+                            },
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     },
@@ -375,132 +503,161 @@ fun WorkspaceScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Box {
-                            IconButton(
-                                onClick = { showAttachMenu = true },
-                                modifier = Modifier.testTag("attach_menu_button")
-                            ) {
+                    Box {
+                        Surface(
+                            onClick = { showPlusMenu = true },
+                            enabled = !isBenchmarkRunning,
+                            color = MaterialTheme.colorScheme.background,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("attach_menu_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Default.Add,
-                                    contentDescription = "إرفاق صورة أو ملف",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = showAttachMenu,
-                                onDismissRequest = { showAttachMenu = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("إرفاق صورة") },
-                                    leadingIcon = { Icon(Icons.Default.Image, contentDescription = null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        photoPickerLauncher.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("إرفاق ملف أو شيفرة") },
-                                    leadingIcon = { Icon(Icons.Default.AttachFile, contentDescription = null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        documentPickerLauncher.launch(arrayOf("*/*"))
-                                    }
+                                    contentDescription = "المرفقات والمهارات",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                         }
 
-                        Surface(
-                            onClick = { showProjectPicker = true },
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("composer_project_chip")
+                        DropdownMenu(
+                            expanded = showPlusMenu,
+                            onDismissRequest = { showPlusMenu = false },
+                            containerColor = MaterialTheme.colorScheme.surface
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.FolderOpen,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp),
-                                    tint = if (activeProject.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            DropdownMenuItem(
+                                text = { Text("اختيار مهارة") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Extension,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                },
+                                modifier = Modifier.testTag("skills_picker_button"),
+                                onClick = {
+                                    showPlusMenu = false
+                                    showSkillsPicker = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("إرفاق صورة") },
+                                leadingIcon = { Icon(Icons.Default.Image, contentDescription = null) },
+                                onClick = {
+                                    showPlusMenu = false
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("إرفاق ملف أو شيفرة") },
+                                leadingIcon = { Icon(Icons.Default.AttachFile, contentDescription = null) },
+                                onClick = {
+                                    showPlusMenu = false
+                                    documentPickerLauncher.launch(arrayOf("*/*"))
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (activeProject.isBlank()) "تحديد المشروع"
+                                        else "المشروع: $activeProject"
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
+                                onClick = {
+                                    showPlusMenu = false
+                                    showProjectPicker = true
+                                }
+                            )
+                            if (visibleMessages.isNotEmpty() && !isBusy) {
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
                                 )
-                                Text(
-                                    text = activeProject.ifBlank { "مساحة العمل" },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 120.dp)
-                                )
-                            }
-                        }
-
-                        if (visibleMessages.isNotEmpty() && !isBusy) {
-                            IconButton(
-                                onClick = onClearChat,
-                                modifier = Modifier.testTag("clear_chat_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DeleteSweep,
-                                    contentDescription = "مسح المحادثة الحالية",
-                                    modifier = Modifier.size(19.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "مسح المحادثة الحالية",
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.DeleteSweep,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("clear_chat_button"),
+                                    onClick = {
+                                        showPlusMenu = false
+                                        onClearChat()
+                                    }
                                 )
                             }
                         }
                     }
 
-                    if (isBusy) {
-                        Surface(
-                            onClick = onStopExecution,
-                            color = MaterialTheme.colorScheme.errorContainer,
-                            shape = CircleShape,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("stop_generation_button")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.Stop,
-                                    contentDescription = "إيقاف التنفيذ",
-                                    tint = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                        }
-                    } else {
-                        val canSend = inputText.isNotBlank() || pendingAttachments.isNotEmpty()
-                        Surface(
-                            onClick = {
-                                if (canSend) {
-                                    val toSend = inputText
-                                    inputText = ""
-                                    onSendPrompt(toSend)
+                    AnimatedContent(
+                        targetState = isBusy,
+                        label = "send_stop_transition"
+                    ) { busyNow ->
+                        if (busyNow) {
+                            Surface(
+                                onClick = onStopExecution,
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("stop_generation_button")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Stop,
+                                        contentDescription = "إيقاف التنفيذ",
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(22.dp)
+                                    )
                                 }
-                            },
-                            enabled = canSend,
-                            color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                            shape = CircleShape,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("send_prompt_button")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "إرسال",
-                                    tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                            }
+                        } else {
+                            val canSend = !isBenchmarkRunning && (inputText.isNotBlank() || pendingAttachments.isNotEmpty())
+                            Surface(
+                                onClick = {
+                                    if (canSend) {
+                                        val toSend = inputText
+                                        inputText = ""
+                                        onSendPrompt(toSend)
+                                    }
+                                },
+                                enabled = canSend,
+                                color = if (canSend) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.background
+                                },
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("send_prompt_button")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "إرسال",
+                                        tint = if (canSend) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -512,6 +669,7 @@ fun WorkspaceScreen(
     if (showProjectPicker) {
         AlertDialog(
             onDismissRequest = { showProjectPicker = false },
+            containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("اختيار نطاق المشروع") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -520,7 +678,11 @@ fun WorkspaceScreen(
                             onSelectProject("")
                             showProjectPicker = false
                         },
-                        color = if (activeProject.isBlank()) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        color = if (activeProject.isBlank()) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.background
+                        },
                         shape = MaterialTheme.shapes.medium
                     ) {
                         Text(
@@ -537,7 +699,11 @@ fun WorkspaceScreen(
                                 onSelectProject(proj.name)
                                 showProjectPicker = false
                             },
-                            color = if (activeProject == proj.name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            color = if (activeProject == proj.name) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.background
+                            },
                             shape = MaterialTheme.shapes.medium
                         ) {
                             Row(
@@ -591,7 +757,22 @@ fun WorkspaceScreen(
             onDismiss = onCloseFilePreview
         )
     }
+
+    if (showSkillsPicker) {
+        SkillsPickerBottomSheet(
+            skills = skills,
+            selectedSkillId = selectedSkillId,
+            onSelectSkill = onSelectSkill,
+            onManageSkills = onNavigateToSkills,
+            onDismiss = { showSkillsPicker = false }
+        )
+    }
 }
+
+private data class StarterSuggestion(
+    val text: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector
+)
 
 @Composable
 private fun AgentEmptyHome(
@@ -600,70 +781,35 @@ private fun AgentEmptyHome(
     onNavigateToModels: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val primaryColor = MaterialTheme.colorScheme.primary
-    val secondaryColor = MaterialTheme.colorScheme.secondary
-
     Column(
-        modifier = modifier.padding(horizontal = 12.dp),
+        modifier = modifier
+            .padding(horizontal = 6.dp)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Canvas(modifier = Modifier.size(56.dp)) {
-            val radius = size.minDimension / 2f
-            drawCircle(
-                color = primaryColor.copy(alpha = 0.22f),
-                radius = radius,
-                style = Stroke(width = 2.dp.toPx())
-            )
-            drawCircle(
-                color = primaryColor,
-                radius = radius * 0.56f,
-                style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
-            )
-            drawCircle(
-                color = secondaryColor,
-                radius = 4.dp.toPx(),
-                center = Offset(size.width * 0.78f, size.height * 0.24f)
-            )
-        }
-
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(20.dp))
 
         Text(
             text = "كيف يمكنني مساعدتك اليوم؟",
-            style = MaterialTheme.typography.headlineSmall,
+            style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Bold,
-            textAlign = TextAlign.Center
+            textAlign = TextAlign.Center,
+            color = MaterialTheme.colorScheme.onBackground
         )
 
-        Spacer(Modifier.height(6.dp))
-
-        if (runtimeState.activeModelName != null) {
-            Text(
-                text = "يعمل محلياً عبر ${runtimeState.activeModelName} • بدون اتصال",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-        } else {
-            Text(
-                text = "استورد نموذج GGUF وفعّله من صفحة النماذج، ثم عُد هنا للدردشة أو تكليف الوكيل. لن يبدأ النموذج تلقائياً.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 24.dp)
-            )
-            Spacer(Modifier.height(8.dp))
+        if (runtimeState.activeModelName == null) {
+            Spacer(Modifier.height(10.dp))
             Surface(
                 onClick = onNavigateToModels,
-                color = MaterialTheme.colorScheme.primary,
+                color = MaterialTheme.colorScheme.surface,
                 shape = RoundedCornerShape(999.dp),
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("empty_go_models_button")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -671,46 +817,75 @@ private fun AgentEmptyHome(
                         imageVector = Icons.Default.Memory,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onPrimary
+                        tint = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "فتح مكتبة النماذج",
+                        text = "اختر أو استورد نموذجاً للبدء",
                         style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onPrimary
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
         }
 
-        Spacer(Modifier.height(26.dp))
+        Spacer(Modifier.height(28.dp))
 
         val starters = listOf(
-            "أنشئ مشروع بايثون باسم calc مع اختبارات unittest وشغّلها",
-            "اشرح الفرق بين البرمجة المتزامنة وغير المتزامنة باختصار",
-            "اكتب سكريبت Python يحلل بيانات مبيعات ويحفظ تقريراً في report.txt"
+            StarterSuggestion(
+                text = "اشرح لي كيف تعمل نماذج اللغة الكبيرة محلياً",
+                icon = Icons.Default.AutoAwesome
+            ),
+            StarterSuggestion(
+                text = "أنشئ ملف hello.py يطبع جدول ضرب العدد 7",
+                icon = Icons.Default.Code
+            ),
+            StarterSuggestion(
+                text = "شغّل بايثون لحساب الأعداد الأولية حتى 50",
+                icon = Icons.Default.Terminal
+            ),
+            StarterSuggestion(
+                text = "اقرأ ملف hello.py ولخّص وظيفته باختصار",
+                icon = Icons.Default.Description
+            )
         )
+
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            starters.forEach { prompt ->
+            starters.forEach { item ->
                 Surface(
-                    onClick = { onPickStarter(prompt) },
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                    onClick = { onPickStarter(item.text) },
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(18.dp)
                 ) {
-                    Text(
-                        text = prompt,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                    )
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = item.icon,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Text(
+                            text = item.text,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }
+
+        Spacer(Modifier.height(16.dp))
     }
 }
 
@@ -734,7 +909,7 @@ private fun EditorialMessageItem(
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.Start,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (attachments.isNotEmpty()) {
                 Row(
@@ -744,9 +919,8 @@ private fun EditorialMessageItem(
                     attachments.forEach { att ->
                         Surface(
                             onClick = { onOpenFilePreview(att.workspaceRelativePath) },
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(14.dp)
                         ) {
                             if (att.isImage) {
                                 AsyncImage(
@@ -759,7 +933,7 @@ private fun EditorialMessageItem(
                                 )
                             } else {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
@@ -772,15 +946,15 @@ private fun EditorialMessageItem(
                 }
             }
             Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(20.dp, 6.dp, 20.dp, 20.dp),
-                modifier = Modifier.widthIn(max = 360.dp)
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(22.dp, 6.dp, 22.dp, 22.dp),
+                modifier = Modifier.widthIn(max = 330.dp)
             ) {
                 Text(
                     text = msg.content,
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 13.dp)
                 )
             }
         }
@@ -789,8 +963,8 @@ private fun EditorialMessageItem(
 
     if (msg.role == MessageRole.SYSTEM_NOTICE) {
         Surface(
-            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
-            shape = RoundedCornerShape(14.dp)
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+            shape = RoundedCornerShape(16.dp)
         ) {
             Text(
                 text = msg.content,
@@ -798,13 +972,49 @@ private fun EditorialMessageItem(
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(12.dp)
+                    .padding(14.dp)
             )
         }
         return
     }
 
-    // Editorial Assistant Response directly on open canvas
+    val skillCardData = remember(msg.id, msg.toolName, msg.thoughtTrace) {
+        if (msg.toolName?.startsWith("skill_card:") == true && !msg.thoughtTrace.isNullOrBlank()) {
+            runCatching { workspaceJson.decodeFromString<SkillExecutionCardData>(msg.thoughtTrace) }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    var copiedRecently by remember(msg.id) { mutableStateOf(false) }
+    LaunchedEffect(copiedRecently) {
+        if (copiedRecently) {
+            delay(1500L)
+            copiedRecently = false
+        }
+    }
+
+    if (skillCardData != null) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SkillExecutionResultCard(
+                card = skillCardData,
+                onOpenFile = onOpenFilePreview
+            )
+            MessageFooterRow(
+                copied = copiedRecently,
+                onCopy = {
+                    clipboard.setText(AnnotatedString(msg.content))
+                    copiedRecently = true
+                }
+            )
+        }
+        return
+    }
+
+    // Assistant Response: Full-page width directly on background canvas (no bubble, no heavy border)
     val (cleanContent, extractedThought) = remember(msg.id, msg.content, msg.thoughtTrace) {
         val (visible, inlineThought) = ThinkTagStreamFilter.parseFinal(msg.content)
         val mergedThought = listOfNotNull(
@@ -817,17 +1027,17 @@ private fun EditorialMessageItem(
 
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         if (extractedThought.isNotBlank()) {
             Surface(
                 onClick = { showThought = !showThought },
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                color = MaterialTheme.colorScheme.surface,
                 shape = RoundedCornerShape(999.dp),
                 modifier = Modifier.minimumInteractiveComponentSize()
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -835,10 +1045,10 @@ private fun EditorialMessageItem(
                         imageVector = Icons.Default.Psychology,
                         contentDescription = null,
                         modifier = Modifier.size(15.dp),
-                        tint = MaterialTheme.colorScheme.secondary
+                        tint = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = if (showThought) "إخفاء التفكير" else "عرض التفكير الداخلي",
+                        text = if (showThought) "إخفاء التفكير" else "التفكير الداخلي",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -868,29 +1078,50 @@ private fun EditorialMessageItem(
             )
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        MessageFooterRow(
+            copied = copiedRecently,
+            onCopy = {
+                clipboard.setText(AnnotatedString(cleanContent))
+                copiedRecently = true
+            }
+        )
+    }
+}
+
+@Composable
+private fun MessageFooterRow(
+    copied: Boolean,
+    onCopy: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            onClick = onCopy,
+            color = if (copied) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+            shape = RoundedCornerShape(999.dp),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("copy_response_button")
         ) {
-            IconButton(
-                onClick = { clipboard.setText(AnnotatedString(cleanContent)) }
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.ContentCopy,
+                    imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
                     contentDescription = "نسخ الرد",
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    modifier = Modifier.size(15.dp),
+                    tint = if (copied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            }
-            if (msg.tokensPerSecond > 0f) {
                 Text(
-                    text = "${"%.1f".format(msg.tokensPerSecond)} tok/s",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = if (copied) "تم النسخ" else "نسخ",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (copied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
     }
 }
 
@@ -901,7 +1132,7 @@ private fun StreamingAssistantView(
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -910,18 +1141,15 @@ private fun StreamingAssistantView(
             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
             Text(
                 text = when {
-                    isModelThinking -> "يفكّر النموذج..."
-                    streamingDraft.isBlank() -> "يعمل الوكيل..."
-                    else -> "يكتب الوكيل..."
+                    isModelThinking -> "يفكّر..."
+                    streamingDraft.isBlank() -> "يعمل..."
+                    else -> "يكتب..."
                 },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary
             )
         }
         if (streamingDraft.isNotBlank()) {
-            // While streaming, render plain text: re-parsing markdown code fences
-            // on every token batch is a major source of jank / char-by-char lag.
-            // The final saved message still goes through FormattedAssistantMessage.
             Text(
                 text = streamingDraft,
                 style = MaterialTheme.typography.bodyLarge,
@@ -939,12 +1167,11 @@ private fun PendingAttachmentChip(
     onRemove: () -> Unit
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+        color = MaterialTheme.colorScheme.background,
+        shape = RoundedCornerShape(14.dp)
     ) {
         Row(
-            modifier = Modifier.padding(start = 6.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+            modifier = Modifier.padding(start = 8.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -954,15 +1181,15 @@ private fun PendingAttachmentChip(
                     contentDescription = attachment.displayName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(32.dp)
                         .clip(RoundedCornerShape(8.dp))
                 )
             } else {
                 Icon(
                     imageVector = Icons.Default.Description,
                     contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.secondary
+                    modifier = Modifier.size(17.dp),
+                    tint = MaterialTheme.colorScheme.primary
                 )
             }
             Text(
@@ -972,9 +1199,7 @@ private fun PendingAttachmentChip(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = 110.dp)
             )
-            IconButton(
-                onClick = onRemove
-            ) {
+            IconButton(onClick = onRemove) {
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "إزالة المرفق",

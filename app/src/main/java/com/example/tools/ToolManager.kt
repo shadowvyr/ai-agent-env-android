@@ -12,16 +12,19 @@ import kotlinx.serialization.json.jsonPrimitive
 
 class ToolManager(
     private val repository: AgentRepository,
-    private val gatekeeper: PermissionGatekeeper,
+    val gatekeeper: PermissionGatekeeper,
     val fileTool: WorkspaceFileTool,
     val pythonTool: PythonExecutionTool,
-    val shellTool: RestrictedShellTool
+    val shellTool: RestrictedShellTool,
+    val webTools: WebTools? = null,
+    val webViewExtractor: WebViewJsExtractor? = null
 ) {
     suspend fun executeTool(
         toolKind: ToolKind,
         args: JsonObject,
         taskRunId: String?,
-        bypassGatekeeperForDirectUserAction: Boolean = false
+        bypassGatekeeperForDirectUserAction: Boolean = false,
+        forcedApprovalReason: String? = null
     ): ToolExecutionResult {
         val startMs = System.currentTimeMillis()
         val (summary, payload) = describeAction(toolKind, args)
@@ -29,10 +32,18 @@ class ToolManager(
         val isReadOnlyProjectOp = toolKind == ToolKind.PROJECT_MANAGE &&
             (args.str("action")?.lowercase() in setOf("list", "status", "current", null))
 
-        val decision = if (bypassGatekeeperForDirectUserAction || isReadOnlyProjectOp) {
-            PermissionDecision.ALLOW_ONCE
-        } else {
-            gatekeeper.requestApprovalIfNeeded(
+        val decision = when {
+            !forcedApprovalReason.isNullOrBlank() -> {
+                gatekeeper.requestForcedApproval(
+                    toolKind = toolKind,
+                    actionTitle = toolKind.arabicName,
+                    actionSummary = summary,
+                    rawPayload = payload,
+                    reason = forcedApprovalReason
+                )
+            }
+            bypassGatekeeperForDirectUserAction || isReadOnlyProjectOp -> PermissionDecision.ALLOW_ONCE
+            else -> gatekeeper.requestApprovalIfNeeded(
                 toolKind = toolKind,
                 actionTitle = toolKind.arabicName,
                 actionSummary = summary,
@@ -190,6 +201,28 @@ class ToolManager(
                         else -> throw IllegalArgumentException("الإجراء '$action' غير مدعوم. المتاح: list, create, switch, delete.")
                     }
                 }
+                ToolKind.WEB_SEARCH -> {
+                    val wt = webTools ?: throw IllegalStateException("أدوات الويب غير مهيأة.")
+                    val query = args.str("query") ?: throw IllegalArgumentException("المعامل 'query' مطلوب.")
+                    val maxResults = args.str("max_results")?.toIntOrNull() ?: WebTools.DEFAULT_MAX_SEARCH_RESULTS
+                    output = wt.webSearch(query, maxResults)
+                }
+                ToolKind.WEB_FETCH -> {
+                    val wt = webTools ?: throw IllegalStateException("أدوات الويب غير مهيأة.")
+                    val url = args.str("url") ?: throw IllegalArgumentException("المعامل 'url' مطلوب.")
+                    output = wt.fetchUrl(url)
+                }
+                ToolKind.FILE_DOWNLOAD -> {
+                    val wt = webTools ?: throw IllegalStateException("أدوات الويب غير مهيأة.")
+                    val url = args.str("url") ?: throw IllegalArgumentException("المعامل 'url' مطلوب.")
+                    val path = args.str("path") ?: throw IllegalArgumentException("المعامل 'path' مطلوب.")
+                    output = wt.downloadFile(url, path)
+                }
+                ToolKind.WEBVIEW_FETCH -> {
+                    val extractor = webViewExtractor ?: throw IllegalStateException("متصفح WebView غير مهيأ.")
+                    val url = args.str("url") ?: throw IllegalArgumentException("المعامل 'url' مطلوب.")
+                    output = extractor.fetchRenderedText(url)
+                }
             }
         } catch (e: Exception) {
             success = false
@@ -232,20 +265,35 @@ class ToolManager(
             ToolKind.PROJECT_SEARCH -> "بحث داخل ملفات المشروع عن: ${args.str("query").orEmpty()}" to args.toString()
             ToolKind.TEST_RUN -> "تشغيل اختبارات Python (unittest): ${args.str("path").orEmpty().ifBlank { args.str("pattern").orEmpty().ifBlank { "test*.py" } }}" to args.toString()
             ToolKind.PROJECT_MANAGE -> "إدارة المشاريع (${args.str("action").orEmpty()}): ${args.str("name").orEmpty()}" to args.toString()
+            ToolKind.WEB_SEARCH -> "بحث في الويب عن: ${args.str("query").orEmpty()}" to args.toString()
+            ToolKind.WEB_FETCH -> "جلب نص الصفحة: ${args.str("url").orEmpty()}" to args.toString()
+            ToolKind.FILE_DOWNLOAD -> "تنزيل ملف إلى '${args.str("path").orEmpty()}' من: ${args.str("url").orEmpty()}" to args.toString()
+            ToolKind.WEBVIEW_FETCH -> "فتح صفحة بـ JavaScript: ${args.str("url").orEmpty()}" to args.toString()
         }
     }
 
     suspend fun requestPythonDeleteApproval(
         summary: String,
         code: String,
-        taskRunId: String?
+        taskRunId: String?,
+        forcedApprovalReason: String? = null
     ): PermissionDecision {
-        val decision = gatekeeper.requestApprovalIfNeeded(
-            toolKind = ToolKind.FILE_DELETE,
-            actionTitle = "حذف ملف داخل Python",
-            actionSummary = summary,
-            rawPayload = code.take(1200)
-        )
+        val decision = if (!forcedApprovalReason.isNullOrBlank()) {
+            gatekeeper.requestForcedApproval(
+                toolKind = ToolKind.FILE_DELETE,
+                actionTitle = "حذف ملف داخل Python",
+                actionSummary = summary,
+                rawPayload = code.take(1200),
+                reason = forcedApprovalReason
+            )
+        } else {
+            gatekeeper.requestApprovalIfNeeded(
+                toolKind = ToolKind.FILE_DELETE,
+                actionTitle = "حذف ملف داخل Python",
+                actionSummary = summary,
+                rawPayload = code.take(1200)
+            )
+        }
         if (decision == PermissionDecision.DENY) {
             repository.recordToolAudit(
                 taskRunId = taskRunId,
@@ -262,5 +310,5 @@ class ToolManager(
         return decision
     }
 
-    private fun JsonObject.str(key: String): String? = this[key]?.jsonPrimitive?.content
+    private fun JsonObject.str(key: String): String? = runCatching { this[key]?.jsonPrimitive?.content }.getOrNull()
 }

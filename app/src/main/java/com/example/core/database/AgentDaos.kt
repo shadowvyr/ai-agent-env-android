@@ -95,6 +95,12 @@ interface AuditDao {
     @Query("SELECT * FROM agent_task_runs ORDER BY startedAt DESC LIMIT 50")
     fun observeTaskRuns(): Flow<List<AgentTaskRunEntity>>
 
+    @Query("SELECT * FROM agent_task_runs WHERE id = :id LIMIT 1")
+    suspend fun getTaskRunById(id: String): AgentTaskRunEntity?
+
+    @Query("SELECT * FROM agent_task_runs WHERE sessionId = :sessionId AND status = 'PAUSED' ORDER BY startedAt DESC LIMIT 1")
+    fun observeLatestPausedTaskForSession(sessionId: String): Flow<AgentTaskRunEntity?>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertTaskRun(run: AgentTaskRunEntity)
 
@@ -102,7 +108,10 @@ interface AuditDao {
         "UPDATE agent_task_runs SET status = :status, stepsSummary = :stepsSummary, " +
             "finalOutput = :finalOutput, planStepsJson = :planStepsJson, " +
             "progressPercent = :progressPercent, retryCount = :retryCount, " +
-            "lastError = :lastError, completedAt = :completedAt WHERE id = :id"
+            "lastError = :lastError, currentStepIndex = :currentStepIndex, " +
+            "maxSteps = :maxSteps, rollingSummary = :rollingSummary, " +
+            "seenSignaturesJson = :seenSignaturesJson, producedFilesJson = :producedFilesJson, " +
+            "completedAt = :completedAt WHERE id = :id"
     )
     suspend fun updateTaskRun(
         id: String,
@@ -113,6 +122,11 @@ interface AuditDao {
         progressPercent: Int,
         retryCount: Int,
         lastError: String,
+        currentStepIndex: Int,
+        maxSteps: Int,
+        rollingSummary: String,
+        seenSignaturesJson: String,
+        producedFilesJson: String,
         completedAt: Long?
     )
 
@@ -139,4 +153,19 @@ interface PolicyDao {
 
     @Query("UPDATE tool_permission_policies SET mode = :mode, updatedAt = :updatedAt WHERE toolKind = :toolKind")
     suspend fun updateMode(toolKind: ToolKind, mode: ToolPermissionMode, updatedAt: Long = System.currentTimeMillis())
+}
+
+@Dao
+interface BenchmarkDao {
+    @Query("SELECT * FROM benchmark_results ORDER BY createdAt DESC LIMIT 100")
+    fun observeAllResults(): Flow<List<BenchmarkResultEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertResult(result: BenchmarkResultEntity)
+
+    @Query("DELETE FROM benchmark_results WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM benchmark_results")
+    suspend fun clearAll()
 }

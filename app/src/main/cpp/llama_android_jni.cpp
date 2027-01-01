@@ -496,15 +496,16 @@ Java_com_example_engine_LlamaJniBridge_nativeGetActiveGpuDevice(JNIEnv *env, jcl
     return env->NewStringUTF(name);
 }
 
-JNIEXPORT void JNICALL
-Java_com_example_engine_LlamaJniBridge_nativeGenerateCompletion(
+namespace {
+void runCompletionWithGrammarInternal(
     JNIEnv *env,
-    jclass,
     jlong handle,
     jstring formattedPrompt,
     jobjectArray stopTokens,
     jfloat temperature,
     jint maxTokens,
+    jstring grammarStrObj,
+    jstring grammarRootObj,
     jobject callback
 ) {
     auto *session = reinterpret_cast<LlamaSessionContext *>(handle);
@@ -536,8 +537,26 @@ Java_com_example_engine_LlamaJniBridge_nativeGenerateCompletion(
     std::string promptStr(promptChars ? promptChars : "");
     if (promptChars) env->ReleaseStringUTFChars(formattedPrompt, promptChars);
 
+    std::string grammarStr;
+    if (grammarStrObj) {
+        const char *gChars = env->GetStringUTFChars(grammarStrObj, nullptr);
+        if (gChars) {
+            grammarStr.assign(gChars);
+            env->ReleaseStringUTFChars(grammarStrObj, gChars);
+        }
+    }
+
+    std::string grammarRoot = "root";
+    if (grammarRootObj) {
+        const char *rChars = env->GetStringUTFChars(grammarRootObj, nullptr);
+        if (rChars && rChars[0] != '\0') {
+            grammarRoot.assign(rChars);
+        }
+        if (rChars) env->ReleaseStringUTFChars(grammarRootObj, rChars);
+    }
+
     std::vector<std::string> stops;
-    jsize stopLen = env->GetArrayLength(stopTokens);
+    jsize stopLen = stopTokens ? env->GetArrayLength(stopTokens) : 0;
     for (jsize i = 0; i < stopLen; ++i) {
         auto jStop = static_cast<jstring>(env->GetObjectArrayElement(stopTokens, i));
         if (jStop) {
@@ -586,7 +605,6 @@ Java_com_example_engine_LlamaJniBridge_nativeGenerateCompletion(
     }
     tokens.resize(static_cast<size_t>(tokenized));
 
-    // Reuse KV prefix from the previous turn when supported by the model memory backend
     size_t commonPrefix = 0;
     const size_t minLen = std::min(session->cached_tokens.size(), tokens.size());
     while (commonPrefix < minLen && session->cached_tokens[commonPrefix] == tokens[commonPrefix]) {
@@ -654,6 +672,20 @@ Java_com_example_engine_LlamaJniBridge_nativeGenerateCompletion(
 
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler *sampler = llama_sampler_chain_init(sparams);
+    if (!grammarStr.empty()) {
+        llama_sampler *grammarSampler = llama_sampler_init_grammar(
+            session->vocab,
+            grammarStr.c_str(),
+            grammarRoot.c_str()
+        );
+        if (!grammarSampler) {
+            llama_sampler_free(sampler);
+            llama_batch_ext_free(batch);
+            emitError("فشل تحليل قواعد GBNF لتقييد مخرجات JSON.");
+            return;
+        }
+        llama_sampler_chain_add(sampler, grammarSampler);
+    }
     if (temperature <= 0.02f) {
         llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
     } else {
@@ -732,10 +764,7 @@ Java_com_example_engine_LlamaJniBridge_nativeGenerateCompletion(
                 const auto now = std::chrono::steady_clock::now();
                 const auto sinceFlushMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFlushTime).count();
 
-                // Flush in larger chunks (was >=16 bytes / word boundary, which
-                // fires a JNI call + Compose recomposition almost per token).
-                // First token flushes immediately so TTFT feels instant.
-                const bool isFirstFlush = (generatedCount <= 2);
+                const bool isFirstFlush = (generatedCount <= 2) || !grammarStr.empty();
                 const bool shouldFlush = isFirstFlush || candidateLen >= 48 || sinceFlushMs >= 50;
                 if (shouldFlush) {
                     size_t validLen = validUtf8PrefixLen(candidate);
@@ -805,6 +834,41 @@ Java_com_example_engine_LlamaJniBridge_nativeGenerateCompletion(
     emitProgressIfDue(true);
     env->CallVoidMethod(callback, onCompletedMethod, generatedCount, tps);
 }
+} // namespace
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_LlamaJniBridge_nativeGenerateCompletion(
+    JNIEnv *env,
+    jclass,
+    jlong handle,
+    jstring formattedPrompt,
+    jobjectArray stopTokens,
+    jfloat temperature,
+    jint maxTokens,
+    jobject callback
+) {
+    runCompletionWithGrammarInternal(
+        env, handle, formattedPrompt, stopTokens, temperature, maxTokens, nullptr, nullptr, callback
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_LlamaJniBridge_nativeGenerateCompletionWithGrammar(
+    JNIEnv *env,
+    jclass,
+    jlong handle,
+    jstring formattedPrompt,
+    jobjectArray stopTokens,
+    jfloat temperature,
+    jint maxTokens,
+    jstring grammarStr,
+    jstring grammarRoot,
+    jobject callback
+) {
+    runCompletionWithGrammarInternal(
+        env, handle, formattedPrompt, stopTokens, temperature, maxTokens, grammarStr, grammarRoot, callback
+    );
+}
 
 JNIEXPORT void JNICALL
 Java_com_example_engine_LlamaJniBridge_nativeAbortGeneration(JNIEnv *, jclass, jlong handle) {
@@ -828,6 +892,387 @@ Java_com_example_engine_LlamaJniBridge_nativeUnloadModel(JNIEnv *, jclass, jlong
         llama_backend_free();
     }
     LOGI("Unloaded GGUF model and freed context");
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_example_engine_LlamaJniBridge_nativeIsVulkanDeviceAvailable(JNIEnv *, jclass) {
+    std::lock_guard<std::mutex> lock(g_backend_mutex);
+    ensureBackendsInitializedLocked();
+    if (!llama_supports_gpu_offload()) return JNI_FALSE;
+    return !findUsableGpuDeviceName().empty() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_example_engine_LlamaJniBridge_nativeLoadModelForBenchmark(
+    JNIEnv *env,
+    jclass,
+    jstring modelPath,
+    jint contextTokens,
+    jint threadCount,
+    jint gpuLayers,
+    jboolean requireGpuOffload,
+    jboolean useMmap,
+    jboolean flashAttention,
+    jboolean kvCacheQ8
+) {
+    const char *pathChars = env->GetStringUTFChars(modelPath, nullptr);
+    if (!pathChars) {
+        setLastError("تعذر قراءة مسار ملف النموذج من الذاكرة.");
+        return 0L;
+    }
+    std::string pathStr(pathChars);
+    env->ReleaseStringUTFChars(modelPath, pathChars);
+
+    {
+        std::lock_guard<std::mutex> lock(g_backend_mutex);
+        ensureBackendsInitializedLocked();
+        g_last_error.clear();
+        g_last_llama_log.clear();
+    }
+
+    const bool mustUseGpu = (requireGpuOffload == JNI_TRUE);
+    const std::string gpuDeviceName = findUsableGpuDeviceName();
+    if (mustUseGpu && (!llama_supports_gpu_offload() || gpuDeviceName.empty())) {
+        setLastError("تعذّر تشغيل القياس على GPU (Vulkan): لا يتوفر جهاز Vulkan فعّال أو أن المحرك مبني لـ CPU فقط. لن يتم تسجيل نتيجة CPU بدلاً منه.");
+        return 0L;
+    }
+
+    auto mparams = llama_model_default_params();
+    mparams.load_mode = (useMmap == JNI_TRUE) ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+    const int32_t clampedGpuLayers = mustUseGpu
+        ? (gpuLayers > 0 ? (gpuLayers > 999 ? 999 : gpuLayers) : 99)
+        : 0;
+    mparams.n_gpu_layers = clampedGpuLayers;
+
+    llama_model *model = llama_model_load_from_file(pathStr.c_str(), mparams);
+    if (!model) {
+        std::string nativeDiag = consumeLastLlamaLog();
+        LOGE("Benchmark model load failed (gpu=%d, device=%s): %s",
+             clampedGpuLayers,
+             gpuDeviceName.empty() ? "-" : gpuDeviceName.c_str(),
+             nativeDiag.c_str());
+        std::string userMsg = mustUseGpu
+            ? "فشل تحميل النموذج ونقل طبقاته إلى Vulkan GPU."
+            : "فشل تحميل النموذج على المعالج لإجراء القياس.";
+        if (!nativeDiag.empty()) {
+            userMsg += " [" + nativeDiag + "]";
+        }
+        setLastError(userMsg);
+        return 0L;
+    }
+
+    auto *session = new LlamaSessionContext();
+
+    auto cparams = llama_context_default_params();
+    const int32_t clampedCtx = contextTokens < 256 ? 256 : (contextTokens > 8192 ? 8192 : contextTokens);
+    const int32_t clampedThreads = threadCount < 1 ? 1 : (threadCount > 16 ? 16 : threadCount);
+    const uint32_t batchCap = static_cast<uint32_t>(clampedCtx < 2048 ? clampedCtx : 2048);
+    cparams.n_ctx = static_cast<uint32_t>(clampedCtx);
+    cparams.n_batch = batchCap;
+    cparams.n_ubatch = batchCap;
+    cparams.n_threads = clampedThreads;
+    cparams.n_threads_batch = clampedThreads;
+
+    const bool wantFa = (flashAttention == JNI_TRUE);
+    const bool wantKvQ8 = (kvCacheQ8 == JNI_TRUE);
+    cparams.flash_attn_type = wantFa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cparams.type_k = wantKvQ8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    cparams.type_v = (wantKvQ8 && wantFa) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+
+    cparams.abort_callback = [](void *data) -> bool {
+        auto *s = reinterpret_cast<LlamaSessionContext *>(data);
+        return s != nullptr && s->abort_requested.load();
+    };
+    cparams.abort_callback_data = session;
+
+    bool activeFa = wantFa;
+    bool activeKvQ8 = wantKvQ8 && (cparams.type_k == GGML_TYPE_Q8_0);
+    llama_context *ctx = llama_init_from_model(model, cparams);
+    if (!ctx && (wantFa || wantKvQ8)) {
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cparams.type_k = GGML_TYPE_F16;
+        cparams.type_v = GGML_TYPE_F16;
+        activeFa = false;
+        activeKvQ8 = false;
+        ctx = llama_init_from_model(model, cparams);
+    }
+
+    if (!ctx) {
+        std::string nativeDiag = consumeLastLlamaLog();
+        delete session;
+        llama_model_free(model);
+        std::string userMsg = mustUseGpu
+            ? "تعذر حجز ذاكرة السياق للقياس على GPU (Vulkan)."
+            : "تعذر حجز ذاكرة السياق للقياس على CPU.";
+        if (!nativeDiag.empty()) {
+            userMsg += " [" + nativeDiag + "]";
+        }
+        setLastError(userMsg);
+        return 0L;
+    }
+
+    session->model = model;
+    session->ctx = ctx;
+    session->vocab = llama_model_get_vocab(model);
+    session->context_tokens = static_cast<int32_t>(llama_n_ctx(ctx));
+    session->thread_count = clampedThreads;
+    session->flash_attn_active = activeFa;
+    session->kv_q8_active = activeKvQ8;
+    session->gpu_layers_active = clampedGpuLayers;
+    session->gpu_device_name = mustUseGpu ? gpuDeviceName : std::string();
+
+    {
+        std::lock_guard<std::mutex> lock(g_backend_mutex);
+        g_active_sessions++;
+    }
+
+    return reinterpret_cast<jlong>(session);
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_LlamaJniBridge_nativeRunBenchmark(
+    JNIEnv *env,
+    jclass,
+    jlong handle,
+    jint prefillTokens,
+    jint decodeTokens,
+    jobject callback
+) {
+    auto *session = reinterpret_cast<LlamaSessionContext *>(handle);
+    if (!session || !session->ctx || !session->vocab || !callback) {
+        return;
+    }
+
+    session->abort_requested.store(false);
+    {
+        std::lock_guard<std::mutex> lock(g_backend_mutex);
+        g_last_llama_log.clear();
+    }
+
+    jclass cbClass = env->GetObjectClass(callback);
+    jmethodID onProgressMethod = env->GetMethodID(cbClass, "onBenchmarkProgress", "(IIJ)V");
+    jmethodID onCompletedMethod = env->GetMethodID(cbClass, "onBenchmarkCompleted", "(DDDJDD)V");
+    jmethodID onCancelledMethod = env->GetMethodID(cbClass, "onBenchmarkCancelled", "()V");
+    jmethodID onErrorMethod = env->GetMethodID(cbClass, "onBenchmarkError", "(Ljava/lang/String;)V");
+
+    auto emitError = [&](const std::string &msg) {
+        setLastError(msg);
+        if (onErrorMethod) {
+            jstring err = env->NewStringUTF(msg.c_str());
+            env->CallVoidMethod(callback, onErrorMethod, err);
+            env->DeleteLocalRef(err);
+        }
+    };
+
+    const int32_t targetPrefill = static_cast<int32_t>(prefillTokens);
+    const int32_t targetDecode = static_cast<int32_t>(decodeTokens);
+    const int32_t ctxLimit = static_cast<int32_t>(llama_n_ctx(session->ctx));
+
+    if (targetPrefill <= 0 || targetDecode <= 0) {
+        emitError("قيم Prefill أو Decode غير صالحة للقياس.");
+        return;
+    }
+    if (targetPrefill + targetDecode > ctxLimit) {
+        emitError("مجموع Prefill + Decode يتجاوز حجم السياق (n_ctx).");
+        return;
+    }
+
+    // Clear KV / hybrid state cleanly before every benchmark run.
+    session->cached_tokens.clear();
+    llama_memory_clear(llama_get_memory(session->ctx), true);
+
+    // Construct an exact-length deterministic prefill token sequence.
+    const std::string seedText = "The quick brown fox jumps over the lazy dog while benchmarking local inference throughput. ";
+    int32_t nSeed = -llama_tokenize(
+        session->vocab,
+        seedText.c_str(),
+        static_cast<int32_t>(seedText.size()),
+        nullptr,
+        0,
+        false,
+        false
+    );
+    std::vector<llama_token> seedTokens;
+    if (nSeed > 0) {
+        seedTokens.resize(static_cast<size_t>(nSeed));
+        int32_t got = llama_tokenize(
+            session->vocab,
+            seedText.c_str(),
+            static_cast<int32_t>(seedText.size()),
+            seedTokens.data(),
+            nSeed,
+            false,
+            false
+        );
+        if (got > 0) {
+            seedTokens.resize(static_cast<size_t>(got));
+        } else {
+            seedTokens.clear();
+        }
+    }
+    // Filter out any EOG tokens from the synthetic prompt pattern.
+    std::vector<llama_token> safePattern;
+    safePattern.reserve(seedTokens.size() + 1);
+    for (llama_token tok : seedTokens) {
+        if (!llama_vocab_is_eog(session->vocab, tok)) {
+            safePattern.push_back(tok);
+        }
+    }
+    if (safePattern.empty()) {
+        llama_token bos = llama_vocab_bos(session->vocab);
+        safePattern.push_back(bos >= 0 ? bos : static_cast<llama_token>(1));
+    }
+
+    std::vector<llama_token> promptTokens;
+    promptTokens.reserve(static_cast<size_t>(targetPrefill));
+    llama_token bosTok = llama_vocab_bos(session->vocab);
+    if (bosTok >= 0 && !llama_vocab_is_eog(session->vocab, bosTok)) {
+        promptTokens.push_back(bosTok);
+    }
+    while (static_cast<int32_t>(promptTokens.size()) < targetPrefill) {
+        const size_t idx = promptTokens.size() % safePattern.size();
+        promptTokens.push_back(safePattern[idx]);
+    }
+
+    llama_batch_ext *batch = llama_batch_ext_init(session->ctx);
+    if (!batch) {
+        emitError("تعذر تهيئة مخزن المعالجة للقياس (llama_batch_ext_init).");
+        return;
+    }
+
+    auto sparams = llama_sampler_chain_default_params();
+    llama_sampler *sampler = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+
+    const int32_t batchSize = static_cast<int32_t>(llama_n_batch(session->ctx));
+    llama_pos curPos = 0;
+    long peakRssMb = readProcessRssMbInternal();
+
+    const auto prefillStart = std::chrono::steady_clock::now();
+
+    for (int32_t offset = 0; offset < targetPrefill; offset += batchSize) {
+        if (session->abort_requested.load()) {
+            llama_batch_ext_free(batch);
+            llama_sampler_free(sampler);
+            if (onCancelledMethod) env->CallVoidMethod(callback, onCancelledMethod);
+            return;
+        }
+        int32_t chunk = targetPrefill - offset;
+        if (chunk > batchSize) chunk = batchSize;
+        llama_batch_ext_clear(batch);
+        for (int32_t j = 0; j < chunk; ++j) {
+            int32_t idx = llama_batch_ext_add_token(batch, 0, promptTokens[static_cast<size_t>(offset + j)]);
+            llama_pos pos = curPos++;
+            llama_batch_ext_set_pos(batch, idx, &pos);
+            bool isLastPrefill = (offset + j == targetPrefill - 1);
+            llama_batch_ext_set_output_logits(batch, idx, isLastPrefill);
+        }
+        int32_t res = llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+        peakRssMb = std::max(peakRssMb, readProcessRssMbInternal());
+        if (res != 0) {
+            llama_batch_ext_free(batch);
+            llama_sampler_free(sampler);
+            if (res == 2 || session->abort_requested.load()) {
+                if (onCancelledMethod) env->CallVoidMethod(callback, onCancelledMethod);
+            } else {
+                std::string diag = consumeLastLlamaLog();
+                std::string msg = "فشل مرحلة Prefill داخل llama.cpp (رمز " + std::to_string(res) + ").";
+                if (!diag.empty()) msg += " [" + diag + "]";
+                emitError(msg);
+            }
+            return;
+        }
+    }
+
+    const auto prefillEnd = std::chrono::steady_clock::now();
+    const double prefillMs = std::max(
+        0.01,
+        std::chrono::duration<double, std::milli>(prefillEnd - prefillStart).count()
+    );
+    const double prefillTps = (static_cast<double>(targetPrefill) * 1000.0) / prefillMs;
+
+    double ttftMs = prefillMs;
+    auto lastProgressAt = prefillEnd;
+    const auto decodeStart = prefillEnd;
+
+    for (int32_t step = 0; step < targetDecode; ++step) {
+        if (session->abort_requested.load()) {
+            llama_batch_ext_free(batch);
+            llama_sampler_free(sampler);
+            if (onCancelledMethod) env->CallVoidMethod(callback, onCancelledMethod);
+            return;
+        }
+
+        // Ignore EOG during benchmark so exactly targetDecode tokens are generated.
+        llama_token nextToken = llama_sampler_sample(sampler, session->ctx, -1);
+
+        const auto now = std::chrono::steady_clock::now();
+        if (step == 0) {
+            ttftMs = std::max(
+                0.01,
+                std::chrono::duration<double, std::milli>(now - prefillStart).count()
+            );
+        }
+
+        peakRssMb = std::max(peakRssMb, readProcessRssMbInternal());
+        const auto sinceProgressMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastProgressAt).count();
+        if (onProgressMethod && ((step + 1) % 8 == 0 || step == targetDecode - 1 || sinceProgressMs >= 150)) {
+            lastProgressAt = now;
+            env->CallVoidMethod(
+                callback,
+                onProgressMethod,
+                static_cast<jint>(step + 1),
+                static_cast<jint>(targetDecode),
+                static_cast<jlong>(peakRssMb)
+            );
+        }
+
+        if (step + 1 < targetDecode) {
+            llama_batch_ext_clear(batch);
+            int32_t idx = llama_batch_ext_add_token(batch, 0, nextToken);
+            llama_pos nextPos = curPos++;
+            llama_batch_ext_set_pos(batch, idx, &nextPos);
+            llama_batch_ext_set_output_logits(batch, idx, true);
+            int32_t decRes = llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+            peakRssMb = std::max(peakRssMb, readProcessRssMbInternal());
+            if (decRes != 0) {
+                llama_batch_ext_free(batch);
+                llama_sampler_free(sampler);
+                if (decRes == 2 || session->abort_requested.load()) {
+                    if (onCancelledMethod) env->CallVoidMethod(callback, onCancelledMethod);
+                } else {
+                    std::string diag = consumeLastLlamaLog();
+                    std::string msg = "توقّف القياس أثناء مرحلة Decode (رمز " + std::to_string(decRes) + ").";
+                    if (!diag.empty()) msg += " [" + diag + "]";
+                    emitError(msg);
+                }
+                return;
+            }
+        }
+    }
+
+    const auto decodeEnd = std::chrono::steady_clock::now();
+    const double decodeMs = std::max(
+        0.01,
+        std::chrono::duration<double, std::milli>(decodeEnd - decodeStart).count()
+    );
+    const double decodeTps = (static_cast<double>(targetDecode) * 1000.0) / decodeMs;
+
+    llama_batch_ext_free(batch);
+    llama_sampler_free(sampler);
+
+    if (onCompletedMethod) {
+        env->CallVoidMethod(
+            callback,
+            onCompletedMethod,
+            static_cast<jdouble>(prefillTps),
+            static_cast<jdouble>(decodeTps),
+            static_cast<jdouble>(ttftMs),
+            static_cast<jlong>(peakRssMb),
+            static_cast<jdouble>(prefillMs),
+            static_cast<jdouble>(decodeMs)
+        );
+    }
 }
 
 } // extern "C"

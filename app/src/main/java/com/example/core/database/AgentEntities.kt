@@ -99,6 +99,12 @@ data class AgentTaskRunEntity(
     val progressPercent: Int = 0,
     val retryCount: Int = 0,
     val lastError: String = "",
+    val currentStepIndex: Int = 0,
+    val maxSteps: Int = 20,
+    val rollingSummary: String = "",
+    val seenSignaturesJson: String = "[]",
+    val producedFilesJson: String = "[]",
+    val activeProject: String = "",
     val startedAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null
 )
@@ -123,4 +129,31 @@ data class ToolPermissionPolicyEntity(
     @PrimaryKey val toolKind: ToolKind,
     val mode: ToolPermissionMode,
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "benchmark_results")
+data class BenchmarkResultEntity(
+    @PrimaryKey val id: String,
+    val modelId: String,
+    val modelName: String,
+    val accelerator: String,
+    val contextTokens: Int,
+    val prefillTokens: Int,
+    val decodeTokens: Int,
+    val runCount: Int,
+    val modelLoadTimeMs: Long,
+    val avgPrefillTps: Double,
+    val minPrefillTps: Double,
+    val maxPrefillTps: Double,
+    val avgDecodeTps: Double,
+    val minDecodeTps: Double,
+    val maxDecodeTps: Double,
+    val avgTtftMs: Double,
+    val minTtftMs: Double,
+    val maxTtftMs: Double,
+    val avgPeakRamMb: Double,
+    val minPeakRamMb: Long,
+    val maxPeakRamMb: Long,
+    val runsJson: String,
+    val createdAt: Long = System.currentTimeMillis()
 )

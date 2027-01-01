@@ -19,6 +19,7 @@ class AgentRepository(
     val taskRuns: Flow<List<AgentTaskRunEntity>> = db.auditDao().observeTaskRuns()
     val auditLogs: Flow<List<ToolAuditLogEntity>> = db.auditDao().observeToolAuditLogs()
     val policies: Flow<List<ToolPermissionPolicyEntity>> = db.policyDao().observePolicies()
+    val benchmarkResults: Flow<List<BenchmarkResultEntity>> = db.benchmarkDao().observeAllResults()
 
     suspend fun ensureDefaultPolicies() {
         val defaults = mapOf(
@@ -211,7 +212,13 @@ class AgentRepository(
         }
     }
 
-    suspend fun startTaskRun(sessionId: String, goal: String, modelName: String): String {
+    suspend fun startTaskRun(
+        sessionId: String,
+        goal: String,
+        modelName: String,
+        maxSteps: Int = 20,
+        activeProject: String = ""
+    ): String {
         val id = UUID.randomUUID().toString()
         db.auditDao().upsertTaskRun(
             AgentTaskRunEntity(
@@ -220,11 +227,19 @@ class AgentRepository(
                 goal = goal,
                 modelName = modelName,
                 status = AgentRunStatus.PLANNING,
-                stepsSummary = "تحليل الطلب وإعداد خطة العمل"
+                stepsSummary = "تحليل الطلب وإعداد خطة العمل",
+                maxSteps = maxSteps.coerceIn(1, 20),
+                activeProject = activeProject
             )
         )
         return id
     }
+
+    suspend fun getTaskRun(runId: String): AgentTaskRunEntity? =
+        db.auditDao().getTaskRunById(runId)
+
+    fun observeLatestPausedTask(sessionId: String): Flow<AgentTaskRunEntity?> =
+        db.auditDao().observeLatestPausedTaskForSession(sessionId)
 
     suspend fun updateTaskRun(
         runId: String,
@@ -235,6 +250,11 @@ class AgentRepository(
         progressPercent: Int = 0,
         retryCount: Int = 0,
         lastError: String = "",
+        currentStepIndex: Int = 0,
+        maxSteps: Int = 20,
+        rollingSummary: String = "",
+        seenSignaturesJson: String = "[]",
+        producedFilesJson: String = "[]",
         completed: Boolean = false
     ) {
         db.auditDao().updateTaskRun(
@@ -246,6 +266,11 @@ class AgentRepository(
             progressPercent = progressPercent.coerceIn(0, 100),
             retryCount = retryCount.coerceAtLeast(0),
             lastError = lastError.take(1000),
+            currentStepIndex = currentStepIndex.coerceAtLeast(0),
+            maxSteps = maxSteps.coerceIn(1, 20),
+            rollingSummary = rollingSummary.take(2400),
+            seenSignaturesJson = seenSignaturesJson,
+            producedFilesJson = producedFilesJson,
             completedAt = if (completed) System.currentTimeMillis() else null
         )
     }
@@ -284,6 +309,18 @@ class AgentRepository(
 
     suspend fun updateToolPolicy(toolKind: ToolKind, mode: ToolPermissionMode) {
         db.policyDao().updateMode(toolKind, mode)
+    }
+
+    suspend fun saveBenchmarkResult(result: BenchmarkResultEntity) {
+        db.benchmarkDao().insertResult(result)
+    }
+
+    suspend fun deleteBenchmarkResult(id: String) {
+        db.benchmarkDao().deleteById(id)
+    }
+
+    suspend fun clearBenchmarkResults() {
+        db.benchmarkDao().clearAll()
     }
 
     companion object {

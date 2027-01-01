@@ -1,9 +1,7 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -11,31 +9,39 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FactCheck
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -44,6 +50,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -66,13 +73,27 @@ fun MemoryAndLogsScreen(
     onAddMemory: (String, String, MemoryCategory, String) -> Unit,
     onDeleteMemory: (Long) -> Unit,
     onClearAuditLogs: () -> Unit,
+    onResumeTask: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
 
-    Column(modifier = modifier.fillMaxSize().imePadding()) {
-        PrimaryTabRow(selectedTabIndex = selectedTab) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding()
+    ) {
+        PrimaryTabRow(
+            selectedTabIndex = selectedTab,
+            containerColor = MaterialTheme.colorScheme.background,
+            divider = {
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                )
+            }
+        ) {
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
@@ -99,7 +120,7 @@ fun MemoryAndLogsScreen(
                 onAddClick = { showAddDialog = true },
                 onDelete = onDeleteMemory
             )
-            1 -> TaskRunsTab(taskRuns = taskRuns)
+            1 -> TaskRunsTab(taskRuns = taskRuns, onResumeTask = onResumeTask)
             else -> AuditLogsTab(auditLogs = auditLogs, onClear = onClearAuditLogs)
         }
     }
@@ -131,8 +152,9 @@ private fun MemoryListTab(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp),
+        contentPadding = PaddingValues(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             Row(
@@ -140,16 +162,24 @@ private fun MemoryListTab(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                OutlinedTextField(
+                TextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
                     placeholder = { Text("بحث في الذاكرة المحلية...") },
                     singleLine = true,
+                    shape = RoundedCornerShape(999.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    ),
                     modifier = Modifier.weight(1f)
                 )
                 Button(
                     onClick = onAddClick,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                     modifier = Modifier.testTag("add_memory_button")
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -162,14 +192,15 @@ private fun MemoryListTab(
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    shape = RoundedCornerShape(18.dp)
                 ) {
                     Text(
                         text = "لا توجد سجلات ذاكرة محفوظة في SQLite حتى الآن. يمكنك إضافة تفضيلات أو حقائق يستعين بها الوكيل تلقائياً.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp)
                     )
                 }
             }
@@ -177,13 +208,12 @@ private fun MemoryListTab(
             items(filtered, key = { it.id }) { mem ->
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    shape = RoundedCornerShape(18.dp)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp),
+                            .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Row(
@@ -198,8 +228,8 @@ private fun MemoryListTab(
                             ) {
                                 StatusPill(
                                     text = mem.category.arabicLabel,
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                                 Text(
                                     text = mem.title,
@@ -231,25 +261,30 @@ private fun MemoryListTab(
 }
 
 @Composable
-private fun TaskRunsTab(taskRuns: List<AgentTaskRunEntity>) {
+private fun TaskRunsTab(
+    taskRuns: List<AgentTaskRunEntity>,
+    onResumeTask: (String) -> Unit
+) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp),
+        contentPadding = PaddingValues(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (taskRuns.isEmpty()) {
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    shape = RoundedCornerShape(18.dp)
                 ) {
                     Text(
                         text = "لم يتم تشغيل مهام وكيل مستقل بعد.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp)
                     )
                 }
             }
@@ -262,13 +297,12 @@ private fun TaskRunsTab(taskRuns: List<AgentTaskRunEntity>) {
                 }
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    shape = RoundedCornerShape(18.dp)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp),
+                            .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Row(
@@ -289,10 +323,10 @@ private fun TaskRunsTab(taskRuns: List<AgentTaskRunEntity>) {
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "${run.modelName} • التقدم: ${run.progressPercent}%" +
+                            text = "${run.modelName} • الخطوة: ${run.currentStepIndex}/${run.maxSteps} • التقدم: ${run.progressPercent}%" +
                                 if (run.retryCount > 0) " • محاولات إصلاح: ${run.retryCount}" else "",
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.secondary
+                            color = MaterialTheme.colorScheme.primary
                         )
                         Text(
                             text = run.stepsSummary,
@@ -309,6 +343,19 @@ private fun TaskRunsTab(taskRuns: List<AgentTaskRunEntity>) {
                         if (run.finalOutput.isNotBlank()) {
                             Text(text = run.finalOutput, style = MaterialTheme.typography.bodyMedium)
                         }
+                        if (run.status == AgentRunStatus.PAUSED) {
+                            FilledTonalButton(
+                                onClick = { onResumeTask(run.id) },
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("resume_task_run_${run.id}")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("استئناف المهمة من الخطوة ${run.currentStepIndex + 1}")
+                            }
+                        }
                     }
                 }
             }
@@ -324,13 +371,15 @@ private fun AuditLogsTab(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp),
+        contentPadding = PaddingValues(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (auditLogs.isNotEmpty()) {
             item {
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = onClear,
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -343,14 +392,15 @@ private fun AuditLogsTab(
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    shape = RoundedCornerShape(18.dp)
                 ) {
                     Text(
                         text = "سجل تدقيق الأدوات فارغ. كل عملية ملفات أو طرفية أو بايثون تُسجل هنا تلقائياً.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp)
                     )
                 }
             }
@@ -358,13 +408,12 @@ private fun AuditLogsTab(
             items(auditLogs, key = { it.id }) { log ->
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    shape = RoundedCornerShape(18.dp)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp),
+                            .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Row(
@@ -407,6 +456,7 @@ private fun AddMemoryDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
         title = { Text("إضافة سجل للذاكرة الدائمة") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -436,7 +486,12 @@ private fun AddMemoryDialog(
                         FilterChip(
                             selected = category == cat,
                             onClick = { category = cat },
-                            label = { Text(cat.arabicLabel) }
+                            label = { Text(cat.arabicLabel) },
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.background,
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
+                            )
                         )
                     }
                 }
@@ -445,7 +500,8 @@ private fun AddMemoryDialog(
         confirmButton = {
             Button(
                 onClick = { onSave(title, content, category, tags) },
-                enabled = title.isNotBlank() && content.isNotBlank()
+                enabled = title.isNotBlank() && content.isNotBlank(),
+                shape = RoundedCornerShape(999.dp)
             ) {
                 Text("حفظ")
             }

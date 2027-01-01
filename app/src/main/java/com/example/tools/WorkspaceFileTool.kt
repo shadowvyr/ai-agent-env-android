@@ -179,6 +179,41 @@ class WorkspaceFileTool(context: Context) {
             "تم حفظ الملف (${relativePath}) بحجم ${file.length()} بايت."
         }
 
+    suspend fun editFile(
+        relativePath: String,
+        newText: String,
+        oldText: String = "",
+        append: Boolean = false
+    ): String = withContext(Dispatchers.IO) {
+        val file = resolveSafePath(relativePath)
+        if (!file.exists() || !file.isFile) {
+            throw IllegalArgumentException("الملف غير موجود داخل مجلد العمل: $relativePath")
+        }
+        val current = file.readText(Charsets.UTF_8)
+        when {
+            oldText.isNotEmpty() -> {
+                if (!current.contains(oldText)) {
+                    throw IllegalArgumentException(
+                        "تعذر التعديل: لم يتم العثور على النص المحدد داخل '$relativePath'. اقرأ الملف أولاً أو تحقق من النص المطلوب استبداله."
+                    )
+                }
+                val updated = current.replaceFirst(oldText, newText)
+                file.writeText(updated, Charsets.UTF_8)
+                "تم تعديل الملف ($relativePath) باستبدال النص بنجاح (${file.length()} بايت)."
+            }
+            append -> {
+                val sep = if (current.isNotEmpty() && !current.endsWith("\n") && !newText.startsWith("\n")) "\n" else ""
+                val updated = current + sep + newText
+                file.writeText(updated, Charsets.UTF_8)
+                "تمت إضافة التعديل إلى نهاية الملف ($relativePath) بنجاح (${file.length()} بايت)."
+            }
+            else -> {
+                file.writeText(newText, Charsets.UTF_8)
+                "تم تحديث محتوى الملف ($relativePath) بنجاح (${file.length()} بايت)."
+            }
+        }
+    }
+
     suspend fun deletePath(relativePath: String): String = withContext(Dispatchers.IO) {
         val target = resolveSafePath(relativePath)
         if (target.canonicalPath == workspaceRoot.canonicalPath) {

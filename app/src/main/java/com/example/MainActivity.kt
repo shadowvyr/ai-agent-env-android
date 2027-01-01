@@ -9,7 +9,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,10 +26,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddComment
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +50,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -70,17 +80,22 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.core.model.EnginePhase
 import com.example.ui.AgentEnvironmentViewModel
-import com.example.ui.components.ActiveModelStatusDialog
 import com.example.ui.components.AgentDrawerSheetContent
 import com.example.ui.components.PermissionApprovalDialog
+import com.example.ui.navigation.AgentEvalRoute
+import com.example.ui.navigation.BenchmarkRoute
 import com.example.ui.navigation.MemoryRoute
 import com.example.ui.navigation.ModelsRoute
 import com.example.ui.navigation.SecurityRoute
+import com.example.ui.navigation.SkillsRoute
 import com.example.ui.navigation.ToolsRoute
 import com.example.ui.navigation.WorkspaceRoute
+import com.example.ui.screens.AgentEvalScreen
+import com.example.ui.screens.BenchmarkScreen
 import com.example.ui.screens.MemoryAndLogsScreen
 import com.example.ui.screens.ModelsScreen
 import com.example.ui.screens.SecurityPolicyScreen
+import com.example.ui.screens.SkillsScreen
 import com.example.ui.screens.ToolsSandboxScreen
 import com.example.ui.screens.WorkspaceScreen
 import com.example.ui.theme.AiAgentEnvironmentTheme
@@ -113,7 +128,7 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
 
-    var showModelStatusDialog by rememberSaveable { mutableStateOf(false) }
+    var showModelMenu by rememberSaveable { mutableStateOf(false) }
     var notificationPermissionAsked by rememberSaveable { mutableStateOf(false) }
 
     val models by viewModel.models.collectAsStateWithLifecycle()
@@ -137,7 +152,14 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
     val importState by viewModel.importState.collectAsStateWithLifecycle()
     val verifyingModelId by viewModel.verifyingModelId.collectAsStateWithLifecycle()
     val sandboxState by viewModel.sandboxState.collectAsStateWithLifecycle()
+    val benchmarkState by viewModel.benchmarkState.collectAsStateWithLifecycle()
+    val benchmarkResults by viewModel.benchmarkResults.collectAsStateWithLifecycle()
+    val agentEvalState by viewModel.agentEvalState.collectAsStateWithLifecycle()
     val pendingPermission by viewModel.pendingPermission.collectAsStateWithLifecycle()
+    val skills by viewModel.skills.collectAsStateWithLifecycle()
+    val selectedSkillId by viewModel.selectedSkillId.collectAsStateWithLifecycle()
+    val pausedTask by viewModel.pausedTaskForSession.collectAsStateWithLifecycle()
+    val shellRunning by viewModel.shellRunning.collectAsStateWithLifecycle()
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -193,6 +215,9 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                 activeSessionId = activeSessionId,
                 activeProject = sandboxState.activeProject,
                 activeModelName = runtimeState.activeModelName,
+                enabledSkillsCount = skills.count { it.enabled },
+                isDarkTheme = settings.darkThemeEnabled,
+                onToggleTheme = viewModel::updateDarkTheme,
                 currentRouteCheck = ::isRouteActive,
                 onNewSession = viewModel::createNewSession,
                 onSelectSession = viewModel::selectSession,
@@ -217,86 +242,195 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                 containerColor = MaterialTheme.colorScheme.background,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 topBar = {
-                    CenterAlignedTopAppBar(
-                        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.background
-                        ),
-                        navigationIcon = {
-                            if (!permanentDrawer) {
-                                IconButton(
-                                    onClick = { coroutineScope.launch { drawerState.open() } },
-                                    modifier = Modifier.testTag("open_drawer_button")
-                                ) {
-                                    Icon(Icons.Default.Menu, contentDescription = "القائمة")
+                    if (!isRouteActive(BenchmarkRoute)) {
+                        CenterAlignedTopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background
+                            ),
+                            navigationIcon = {
+                                if (!permanentDrawer) {
+                                    IconButton(
+                                        onClick = { coroutineScope.launch { drawerState.open() } },
+                                        modifier = Modifier.testTag("open_drawer_button")
+                                    ) {
+                                        Icon(Icons.Default.Menu, contentDescription = "القائمة")
+                                    }
                                 }
-                            }
-                        },
-                        title = {
-                            val isModelLoaded = runtimeState.activeModelId != null &&
-                                (runtimeState.phase == EnginePhase.READY || runtimeState.phase == EnginePhase.GENERATING)
-                            val dotColor = when {
-                                isModelLoaded -> MaterialTheme.colorScheme.primary
-                                runtimeState.phase == EnginePhase.LOADING -> MaterialTheme.colorScheme.tertiary
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                            }
-                            Surface(
-                                onClick = { showModelStatusDialog = true },
-                                color = MaterialTheme.colorScheme.surface,
-                                shape = RoundedCornerShape(999.dp),
-                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
-                                modifier = Modifier.testTag("active_model_pill_button")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Box(
+                            },
+                            title = {
+                                val isModelLoaded = runtimeState.activeModelId != null &&
+                                    (runtimeState.phase == EnginePhase.READY || runtimeState.phase == EnginePhase.GENERATING)
+                                val dotColor = when (runtimeState.phase) {
+                                    EnginePhase.READY, EnginePhase.GENERATING -> MaterialTheme.colorScheme.primary
+                                    EnginePhase.LOADING, EnginePhase.UNLOADING -> MaterialTheme.colorScheme.tertiary
+                                    EnginePhase.ERROR -> MaterialTheme.colorScheme.error
+                                    EnginePhase.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                }
+                                Box {
+                                    Surface(
+                                        onClick = { showModelMenu = true },
+                                        color = Color.Transparent,
+                                        shape = RoundedCornerShape(999.dp),
                                         modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(dotColor)
-                                    )
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text(
-                                            text = runtimeState.activeModelName ?: "اختر نموذجاً",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.widthIn(max = 180.dp)
-                                        )
-                                        if (isModelLoaded && (runtimeState.lastTokensPerSecond > 0f || runtimeState.processRamMb > 0L)) {
-                                            val metaLine = buildList {
-                                                if (runtimeState.lastTokensPerSecond > 0f) {
-                                                    add("${"%.1f".format(runtimeState.lastTokensPerSecond)} t/s")
-                                                }
-                                                if (runtimeState.processRamMb > 0L) {
-                                                    add("${runtimeState.processRamMb} MB")
-                                                }
-                                            }.joinToString(" • ")
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("active_model_pill_button")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(dotColor)
+                                            )
                                             Text(
-                                                text = metaLine,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                text = runtimeState.activeModelName ?: "اختر نموذجاً",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.widthIn(max = 190.dp)
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Default.KeyboardArrowDown,
+                                                contentDescription = "قائمة النماذج",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp)
                                             )
                                         }
                                     }
+
+                                    DropdownMenu(
+                                        expanded = showModelMenu,
+                                        onDismissRequest = { showModelMenu = false },
+                                        containerColor = MaterialTheme.colorScheme.surface
+                                    ) {
+                                        if (models.isEmpty()) {
+                                            DropdownMenuItem(
+                                                text = { Text("لا توجد نماذج مستوردة بعد") },
+                                                enabled = false,
+                                                onClick = {}
+                                            )
+                                        } else {
+                                            models.forEach { model ->
+                                                val isSelected = model.id == runtimeState.activeModelId
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Column {
+                                                            Text(
+                                                                text = model.displayName,
+                                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                            Text(
+                                                                text = "${model.quantizationLabel} • ${model.architecture}",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                            )
+                                                        }
+                                                    },
+                                                    trailingIcon = if (isSelected && isModelLoaded) {
+                                                        {
+                                                            Icon(
+                                                                imageVector = Icons.Default.Check,
+                                                                contentDescription = "نشط",
+                                                                tint = MaterialTheme.colorScheme.primary,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                        }
+                                                    } else null,
+                                                    onClick = {
+                                                        showModelMenu = false
+                                                        if (!isSelected || !isModelLoaded) {
+                                                            viewModel.loadOrSwitchModel(model)
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                        }
+                                        if (isModelLoaded) {
+                                            HorizontalDivider(
+                                                thickness = 0.5.dp,
+                                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                            )
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = "إيقاف النموذج الحالي",
+                                                        color = MaterialTheme.colorScheme.error
+                                                    )
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Stop,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showModelMenu = false
+                                                    viewModel.unloadCurrentModel()
+                                                }
+                                            )
+                                        }
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("إدارة النماذج والأداء...") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Default.Memory,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            },
+                                            onClick = {
+                                                showModelMenu = false
+                                                navigateTo(ModelsRoute)
+                                            }
+                                        )
+                                    }
+                                }
+                            },
+                            actions = {
+                                IconButton(
+                                    onClick = { viewModel.updateInternetEnabled(!settings.internetEnabled) },
+                                    modifier = Modifier.testTag("internet_kill_switch_topbar")
+                                ) {
+                                    Icon(
+                                        imageVector = if (settings.internetEnabled) Icons.Default.Wifi else Icons.Default.WifiOff,
+                                        contentDescription = if (settings.internetEnabled) {
+                                            "إنترنت الوكيل مفعّل — اضغط لإطفائه"
+                                        } else {
+                                            "إنترنت الوكيل متوقف — اضغط لتفعيله"
+                                        },
+                                        tint = if (settings.internetEnabled) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.error
+                                        }
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        viewModel.createNewSession()
+                                        navigateTo(WorkspaceRoute)
+                                    },
+                                    modifier = Modifier.testTag("topbar_new_chat_button")
+                                ) {
+                                    Icon(Icons.Default.AddComment, contentDescription = "محادثة جديدة")
                                 }
                             }
-                        },
-                        actions = {
-                            IconButton(
-                                onClick = {
-                                    viewModel.createNewSession()
-                                    navigateTo(WorkspaceRoute)
-                                },
-                                modifier = Modifier.testTag("topbar_new_chat_button")
-                            ) {
-                                Icon(Icons.Default.AddComment, contentDescription = "محادثة جديدة")
-                            }
-                        }
-                    )
+                        )
+                    }
                 }
             ) { innerPadding ->
                 Box(
@@ -327,6 +461,7 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                                 streamingDraft = streamingDraft,
                                 isModelThinking = isModelThinking,
                                 isBusy = isBusy,
+                                isBenchmarkRunning = benchmarkState.isRunning,
                                 resolveWorkspaceFile = viewModel::resolveWorkspaceFile,
                                 onAttachUri = viewModel::attachUri,
                                 onRemoveAttachment = viewModel::removePendingAttachment,
@@ -343,8 +478,28 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                                 onClearChat = viewModel::clearActiveChat,
                                 onSendPrompt = viewModel::sendPrompt,
                                 onStopExecution = viewModel::stopActiveExecution,
+                                onPauseExecution = viewModel::pauseActiveExecution,
+                                onResumePausedTask = viewModel::resumeTaskRun,
+                                pausedTask = pausedTask,
                                 onNavigateToModels = { navigateTo(ModelsRoute) },
-                                onNavigateToTools = { navigateTo(ToolsRoute) }
+                                onNavigateToTools = { navigateTo(ToolsRoute) },
+                                onNavigateToBenchmark = { navigateTo(BenchmarkRoute) },
+                                skills = skills,
+                                selectedSkillId = selectedSkillId,
+                                onSelectSkill = viewModel::selectSkillForNextPrompt,
+                                onNavigateToSkills = { navigateTo(SkillsRoute) }
+                            )
+                        }
+                        composable<SkillsRoute> {
+                            SkillsScreen(
+                                skills = skills,
+                                onToggleSkill = viewModel::toggleSkillEnabled,
+                                onImportSkillFolder = viewModel::importSkillFolder,
+                                onDeleteCustomSkill = viewModel::deleteCustomSkill,
+                                onUseSkillInChat = { skillId ->
+                                    viewModel.selectSkillForNextPrompt(skillId)
+                                    navigateTo(WorkspaceRoute)
+                                }
                             )
                         }
                         composable<ModelsRoute> {
@@ -360,7 +515,57 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                                 onLoadOrSwitchModel = viewModel::loadOrSwitchModel,
                                 onUnloadModel = viewModel::unloadCurrentModel,
                                 onDeleteModel = viewModel::deleteModel,
-                                onRefreshMemory = viewModel::refreshDeviceMemory
+                                onRefreshMemory = viewModel::refreshDeviceMemory,
+                                onOpenBenchmark = { navigateTo(BenchmarkRoute) }
+                            )
+                        }
+                        composable<BenchmarkRoute> {
+                            val selectedModel = models.firstOrNull { it.id == benchmarkState.selectedModelId }
+                            val effectiveCtx = viewModel.effectiveBenchmarkContextTokens(selectedModel)
+                            BenchmarkScreen(
+                                models = models,
+                                savedResults = benchmarkResults,
+                                runtimeState = runtimeState,
+                                benchmarkState = benchmarkState,
+                                effectiveContextTokens = effectiveCtx,
+                                onNavigateBack = { navController.popBackStack() },
+                                onOpenModelsLibrary = { navigateTo(ModelsRoute) },
+                                onRefreshThermal = viewModel::refreshThermalStatus,
+                                onSelectModel = viewModel::selectBenchmarkModel,
+                                onSelectAccelerator = viewModel::selectBenchmarkAccelerator,
+                                onPrefillSliderChange = viewModel::updateBenchmarkPrefill,
+                                onPrefillInputChange = viewModel::updateBenchmarkPrefillInput,
+                                onNormalizePrefill = viewModel::normalizeBenchmarkPrefillInput,
+                                onDecodeSliderChange = viewModel::updateBenchmarkDecode,
+                                onDecodeInputChange = viewModel::updateBenchmarkDecodeInput,
+                                onNormalizeDecode = viewModel::normalizeBenchmarkDecodeInput,
+                                onRunCountSliderChange = viewModel::updateBenchmarkRunCount,
+                                onRunCountInputChange = viewModel::updateBenchmarkRunCountInput,
+                                onNormalizeRunCount = viewModel::normalizeBenchmarkRunCountInput,
+                                onStartBenchmark = viewModel::startBenchmark,
+                                onCancelBenchmark = viewModel::cancelBenchmark,
+                                onOpenResults = viewModel::openBenchmarkResults,
+                                onDismissResults = viewModel::closeBenchmarkResults,
+                                onDeleteResult = viewModel::deleteBenchmarkResult,
+                                onCopySuccess = {
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar("تم نسخ نتائج القياس إلى الحافظة.")
+                                    }
+                                }
+                            )
+                        }
+                        composable<AgentEvalRoute> {
+                            AgentEvalScreen(
+                                evalState = agentEvalState,
+                                runtimeState = runtimeState,
+                                onStartEval = viewModel::startAgentEval,
+                                onStopEval = viewModel::stopAgentEval,
+                                onNavigateToModels = { navigateTo(ModelsRoute) },
+                                onReportCopied = {
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar("تم نسخ تقرير اختبار الوكيل إلى الحافظة.")
+                                    }
+                                }
                             )
                         }
                         composable<ToolsRoute> {
@@ -384,7 +589,9 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                                 onSearchQueryChange = viewModel::updateSearchQuery,
                                 onRunProjectSearch = viewModel::runProjectSearch,
                                 onShellInputChange = viewModel::updateShellInput,
-                                onRunShell = viewModel::runShellCommand
+                                onRunShell = viewModel::runShellCommand,
+                                shellRunning = shellRunning,
+                                onStopShell = viewModel::stopShellCommand
                             )
                         }
                         composable<MemoryRoute> {
@@ -394,7 +601,11 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                                 auditLogs = auditLogs,
                                 onAddMemory = viewModel::addMemory,
                                 onDeleteMemory = viewModel::deleteMemory,
-                                onClearAuditLogs = viewModel::clearAuditLogs
+                                onClearAuditLogs = viewModel::clearAuditLogs,
+                                onResumeTask = { runId ->
+                                    viewModel.resumeTaskRun(runId)
+                                    navigateTo(WorkspaceRoute)
+                                }
                             )
                         }
                         composable<SecurityRoute> {
@@ -414,7 +625,8 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
                                 onUpdateTemperature = viewModel::updateTemperature,
                                 onUpdateMaxSteps = viewModel::updateMaxAgentSteps,
                                 onUpdateAutoInjectMemory = viewModel::updateAutoInjectMemory,
-                                onUpdateDarkTheme = viewModel::updateDarkTheme
+                                onUpdateDarkTheme = viewModel::updateDarkTheme,
+                                onUpdateInternetEnabled = viewModel::updateInternetEnabled
                             )
                         }
                     }
@@ -436,14 +648,7 @@ private fun AgentEnvironmentAppShell(viewModel: AgentEnvironmentViewModel) {
         }
     }
 
-    if (showModelStatusDialog) {
-        ActiveModelStatusDialog(
-            runtimeState = runtimeState,
-            onUnloadModel = viewModel::unloadCurrentModel,
-            onOpenModelsLibrary = { navigateTo(ModelsRoute) },
-            onDismiss = { showModelStatusDialog = false }
-        )
-    }
+
 
     pendingPermission?.let { req ->
         PermissionApprovalDialog(

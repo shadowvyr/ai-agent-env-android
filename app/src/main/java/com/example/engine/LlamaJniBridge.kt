@@ -10,6 +10,20 @@ interface TokenStreamCallback {
     fun onError(errorMessage: String)
 }
 
+interface BenchmarkJniCallback {
+    fun onBenchmarkProgress(decodedTokens: Int, totalDecodeTokens: Int, peakRssMb: Long)
+    fun onBenchmarkCompleted(
+        prefillTps: Double,
+        decodeTps: Double,
+        ttftMs: Double,
+        peakRssMb: Long,
+        prefillMs: Double,
+        decodeMs: Double
+    )
+    fun onBenchmarkCancelled()
+    fun onBenchmarkError(errorMessage: String)
+}
+
 object LlamaJniBridge {
     val availability: NativeEngineAvailability
     @Volatile
@@ -122,8 +136,43 @@ object LlamaJniBridge {
     )
 
     @JvmStatic
+    external fun nativeGenerateCompletionWithGrammar(
+        handle: Long,
+        formattedPrompt: String,
+        stopTokens: Array<String>,
+        temperature: Float,
+        maxTokens: Int,
+        grammarStr: String,
+        grammarRoot: String,
+        callback: TokenStreamCallback
+    )
+
+    @JvmStatic
     external fun nativeAbortGeneration(handle: Long)
 
     @JvmStatic
     external fun nativeUnloadModel(handle: Long)
+
+    @JvmStatic
+    external fun nativeIsVulkanDeviceAvailable(): Boolean
+
+    @JvmStatic
+    external fun nativeLoadModelForBenchmark(
+        modelPath: String,
+        contextTokens: Int,
+        threadCount: Int,
+        gpuLayers: Int,
+        requireGpuOffload: Boolean,
+        useMmap: Boolean,
+        flashAttention: Boolean,
+        kvCacheQ8: Boolean
+    ): Long
+
+    @JvmStatic
+    external fun nativeRunBenchmark(
+        handle: Long,
+        prefillTokens: Int,
+        decodeTokens: Int,
+        callback: BenchmarkJniCallback
+    )
 }

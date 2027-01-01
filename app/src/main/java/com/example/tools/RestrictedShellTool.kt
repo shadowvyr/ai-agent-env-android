@@ -1,175 +1,262 @@
 package com.example.tools
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
+/**
+ * Runs real commands via `/system/bin/sh` confined to the app's active workspace sandbox.
+ * No root access is ever requested or permitted. Enforces execution timeout, stdout/stderr
+ * byte cap, privilege-escalation blocking, and immediate termination via [stopActiveCommand].
+ */
 class RestrictedShellTool(
-    private val fileTool: WorkspaceFileTool
+    private val fileTool: WorkspaceFileTool,
+    private val sandboxTempDir: File? = null,
+    private val shellBinaryPath: String = DEFAULT_SHELL_BINARY
 ) {
-    private val allowedCommands = setOf(
-        "pwd", "ls", "cat", "head", "tail", "wc", "grep",
-        "mkdir", "touch", "cp", "mv", "rm", "echo", "stat", "help"
-    )
+    private val activeProcess = AtomicReference<Process?>(null)
+    private val stopRequested = AtomicBoolean(false)
+
+    private val _isRunning = MutableStateFlow(false)
+    val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
     fun isMutatingCommand(rawCommand: String): Boolean {
-        val tokens = tokenize(rawCommand)
-        val cmd = tokens.firstOrNull()?.lowercase() ?: return false
-        return cmd in setOf("mkdir", "touch", "cp", "mv", "rm") || ">" in rawCommand
+        val trimmed = rawCommand.trim()
+        if (trimmed.isEmpty()) return false
+        return MUTATING_REGEX.containsMatchIn(trimmed)
     }
 
-    suspend fun execute(rawCommand: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+    fun isDeletionCommand(rawCommand: String): Boolean {
+        val trimmed = rawCommand.trim()
+        if (trimmed.isEmpty()) return false
+        return DELETION_REGEX.containsMatchIn(trimmed)
+    }
+
+    fun isNetworkSendCommand(rawCommand: String): Boolean {
+        val trimmed = rawCommand.trim()
+        if (trimmed.isEmpty()) return false
+        return NETWORK_COMMAND_REGEX.containsMatchIn(trimmed)
+    }
+
+    /**
+     * Immediately kills any currently running shell command process.
+     */
+    fun stopActiveCommand(): Boolean {
+        stopRequested.set(true)
+        val proc = activeProcess.getAndSet(null) ?: return false
+        runCatching { proc.destroy() }
+        runCatching {
+            if (proc.isAlive) {
+                proc.destroyForcibly()
+            }
+        }
+        _isRunning.value = false
+        return true
+    }
+
+    suspend fun execute(
+        rawCommand: String,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        maxOutputBytes: Int = DEFAULT_MAX_OUTPUT_BYTES
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val trimmed = rawCommand.trim()
         if (trimmed.isEmpty()) return@withContext false to "أمر فارغ."
 
-        if (listOf(";", "&&", "||", "|", "`", "$(").any { it in trimmed }) {
-            return@withContext false to "مرفوض أمنياً: لا يُسمح بسلاسل الأوامر أو الأنابيب في الطرفية المقيدة."
+        if (ROOT_OR_PRIV_ESC_REGEX.containsMatchIn(trimmed)) {
+            return@withContext false to "مرفوض أمنياً: لا يُسمح بطلب صلاحيات root أو رفع الامتيازات (su/sudo/magisk/mount)."
         }
 
-        val tokens = tokenize(trimmed)
-        if (tokens.isEmpty()) return@withContext false to "تعذر تحليل الأمر."
-
-        val cmd = tokens[0].lowercase()
-        val args = tokens.drop(1)
-
-        if (cmd !in allowedCommands) {
-            return@withContext false to "الأمر '$cmd' غير مدرج في القائمة البيضاء الآمنة. الأوامر المتاحة: ${allowedCommands.joinToString(", ")}"
+        val shellFile = File(shellBinaryPath)
+        if (!shellFile.exists() || !shellFile.canExecute()) {
+            return@withContext false to "تعذر العثور على الصدفة '$shellBinaryPath' أو تشغيلها."
         }
+
+        // Ensure sandbox directories exist inside app private storage.
+        val workDir = fileTool.activeWorkingDir.apply { mkdirs() }
+        val tmpDir = (sandboxTempDir ?: File(fileTool.workspaceRoot, ".tmp")).apply { mkdirs() }
+        val homeDir = workDir
+
+        val safeTimeoutMs = timeoutMs.coerceIn(500L, MAX_ALLOWED_TIMEOUT_MS)
+        val safeMaxBytes = maxOutputBytes.coerceIn(256, MAX_ALLOWED_OUTPUT_BYTES)
+
+        stopRequested.set(false)
+        _isRunning.value = true
+
+        val pb = ProcessBuilder(shellBinaryPath, "-c", trimmed)
+            .directory(workDir)
+            .redirectErrorStream(true)
+
+        val env = pb.environment()
+        env.clear()
+        env["HOME"] = homeDir.canonicalPath
+        env["PWD"] = workDir.canonicalPath
+        env["TMPDIR"] = tmpDir.canonicalPath
+        env["TEMP"] = tmpDir.canonicalPath
+        env["TMP"] = tmpDir.canonicalPath
+        env["TERM"] = "xterm"
+        env["LANG"] = "C.UTF-8"
+        env["LC_ALL"] = "C.UTF-8"
+        env["PATH"] = if (shellBinaryPath == DEFAULT_SHELL_BINARY) {
+            "/system/bin:/system/xbin"
+        } else {
+            "/usr/local/bin:/usr/bin:/bin"
+        }
+
+        var process: Process? = null
+        val outputBuffer = ByteArrayOutputStream()
+        val wasTruncated = AtomicBoolean(false)
 
         try {
-            val output = when (cmd) {
-                "help" -> "الأوامر المتاحة داخل مساحة العمل المعزولة:\n" +
-                    "pwd, ls [dir], cat <file>, head [-n N] <file>, tail [-n N] <file>, wc <file>, " +
-                    "grep <pattern> <file>, mkdir <dir>, touch <file>, cp <src> <dst>, mv <src> <dst>, rm <path>, stat <path>, echo <text>"
-                "pwd" -> if (fileTool.activeProjectName.isBlank()) "/workspace" else "/workspace/${fileTool.activeProjectName}"
-                "echo" -> args.joinToString(" ")
-                "ls" -> {
-                    val targetRel = args.firstOrNull { !it.startsWith("-") }.orEmpty()
-                    val target = fileTool.resolveSafePath(targetRel)
-                    if (!target.exists()) return@withContext false to "المسار غير موجود: $targetRel"
-                    if (target.isFile) {
-                        "${target.name} (${target.length()} B)"
-                    } else {
-                        val children = target.listFiles()?.sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name }).orEmpty()
-                        if (children.isEmpty()) "(مجلد فارغ)"
-                        else children.joinToString("\n") { f ->
-                            if (f.isDirectory) "[DIR]  ${f.name}/" else "[FILE] ${f.name} (${f.length()} B)"
+            process = pb.start()
+            // Close stdin immediately so interactive commands do not hang waiting for input.
+            runCatching { process.outputStream.close() }
+            activeProcess.set(process)
+
+            val readerThread = Thread {
+                runCatching {
+                    process.inputStream.use { input ->
+                        val chunk = ByteArray(4096)
+                        var captured = 0
+                        while (true) {
+                            val read = input.read(chunk)
+                            if (read == -1) break
+                            val remaining = safeMaxBytes - captured
+                            if (remaining > 0) {
+                                val toWrite = read.coerceAtMost(remaining)
+                                synchronized(outputBuffer) {
+                                    outputBuffer.write(chunk, 0, toWrite)
+                                }
+                                captured += toWrite
+                                if (read > remaining) {
+                                    wasTruncated.set(true)
+                                }
+                            } else {
+                                wasTruncated.set(true)
+                            }
                         }
                     }
                 }
-                "cat" -> {
-                    val path = args.firstOrNull() ?: return@withContext false to "الاستخدام: cat <file>"
-                    fileTool.readFile(path)
-                }
-                "head", "tail" -> {
-                    var linesCount = 20
-                    var fileArg: String? = null
-                    var i = 0
-                    while (i < args.size) {
-                        if (args[i] == "-n" && i + 1 < args.size) {
-                            linesCount = args[i + 1].toIntOrNull()?.coerceIn(1, 200) ?: 20
-                            i += 2
-                        } else {
-                            fileArg = args[i]
-                            i++
-                        }
-                    }
-                    val path = fileArg ?: return@withContext false to "الاستخدام: $cmd [-n N] <file>"
-                    val lines = fileTool.readFile(path).lines()
-                    if (cmd == "head") lines.take(linesCount).joinToString("\n")
-                    else lines.takeLast(linesCount).joinToString("\n")
-                }
-                "wc" -> {
-                    val path = args.firstOrNull() ?: return@withContext false to "الاستخدام: wc <file>"
-                    val content = fileTool.readFile(path, maxChars = 500_000)
-                    val lines = if (content.isEmpty()) 0 else content.lines().size
-                    val words = content.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
-                    val bytes = content.toByteArray(Charsets.UTF_8).size
-                    "الأسطر: $lines | الكلمات: $words | البايتات: $bytes ($path)"
-                }
-                "grep" -> {
-                    if (args.size < 2) return@withContext false to "الاستخدام: grep <pattern> <file>"
-                    val pattern = args[0]
-                    val path = args[1]
-                    val matches = fileTool.readFile(path, maxChars = 200_000)
-                        .lines()
-                        .mapIndexedNotNull { idx, line ->
-                            if (line.contains(pattern, ignoreCase = true)) "${idx + 1}: $line" else null
-                        }
-                    if (matches.isEmpty()) "لا توجد نتائج مطابقة لـ '$pattern'."
-                    else matches.take(80).joinToString("\n")
-                }
-                "mkdir" -> {
-                    val path = args.firstOrNull() ?: return@withContext false to "الاستخدام: mkdir <dir>"
-                    val dir = fileTool.resolveSafePath(path)
-                    if (dir.exists() || dir.mkdirs()) "تم إنشاء المجلد: $path"
-                    else return@withContext false to "تعذر إنشاء المجلد: $path"
-                }
-                "touch" -> {
-                    val path = args.firstOrNull() ?: return@withContext false to "الاستخدام: touch <file>"
-                    val f = fileTool.resolveSafePath(path)
-                    f.parentFile?.mkdirs()
-                    if (!f.exists()) f.createNewFile() else f.setLastModified(System.currentTimeMillis())
-                    "تم تحديث/إنشاء الملف: $path"
-                }
-                "cp" -> {
-                    if (args.size < 2) return@withContext false to "الاستخدام: cp <src> <dst>"
-                    val src = fileTool.resolveSafePath(args[0])
-                    val dst = fileTool.resolveSafePath(args[1])
-                    if (!src.exists() || !src.isFile) return@withContext false to "ملف المصدر غير موجود: ${args[0]}"
-                    dst.parentFile?.mkdirs()
-                    src.copyTo(dst, overwrite = true)
-                    "تم النسخ إلى ${args[1]}"
-                }
-                "mv" -> {
-                    if (args.size < 2) return@withContext false to "الاستخدام: mv <src> <dst>"
-                    val src = fileTool.resolveSafePath(args[0])
-                    val dst = fileTool.resolveSafePath(args[1])
-                    if (!src.exists()) return@withContext false to "العنصر غير موجود: ${args[0]}"
-                    dst.parentFile?.mkdirs()
-                    if (src.renameTo(dst)) "تم النقل إلى ${args[1]}"
-                    else return@withContext false to "فشل النقل."
-                }
-                "rm" -> {
-                    val path = args.firstOrNull { !it.startsWith("-") }
-                        ?: return@withContext false to "الاستخدام: rm <path>"
-                    fileTool.deletePath(path)
-                }
-                "stat" -> {
-                    val path = args.firstOrNull() ?: return@withContext false to "الاستخدام: stat <path>"
-                    val target = fileTool.resolveSafePath(path)
-                    if (!target.exists()) return@withContext false to "غير موجود: $path"
-                    "الاسم: ${target.name} | النوع: ${if (target.isDirectory) "مجلد" else "ملف"} | الحجم: ${target.length()} بايت"
-                }
-                else -> return@withContext false to "أمر غير معروف."
+            }.apply {
+                isDaemon = true
+                name = "sandbox-sh-reader"
+                start()
             }
-            true to output
+
+            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(safeTimeoutMs)
+            var exited = false
+            var timedOut = false
+            while (!exited) {
+                if (stopRequested.get()) {
+                    terminateProcess(process)
+                    break
+                }
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+                if (remainingMs <= 0) {
+                    timedOut = true
+                    terminateProcess(process)
+                    break
+                }
+                exited = process.waitFor(remainingMs.coerceAtMost(100L), TimeUnit.MILLISECONDS)
+            }
+
+            runCatching { readerThread.join(600L) }
+
+            val rawOutput = synchronized(outputBuffer) {
+                outputBuffer.toString(Charsets.UTF_8.name())
+            }.trimEnd()
+            val formatted = buildString {
+                if (rawOutput.isNotEmpty()) append(rawOutput)
+                if (wasTruncated.get()) {
+                    if (isNotEmpty()) append("\n")
+                    append("...(تم اقتطاع المخرجات عند حد ${safeMaxBytes / 1024} كيلوبايت)")
+                }
+            }
+
+            if (stopRequested.get()) {
+                val msg = if (formatted.isNotEmpty()) {
+                    "$formatted\n[تم إيقاف الأمر بواسطة المستخدم]"
+                } else {
+                    "تم إيقاف الأمر بواسطة المستخدم."
+                }
+                return@withContext false to msg
+            }
+
+            if (timedOut) {
+                val msg = if (formatted.isNotEmpty()) {
+                    "$formatted\n[انتهت المهلة القصوى (${safeTimeoutMs / 1000} ثانية) وتم إيقاف العملية]"
+                } else {
+                    "انتهت المهلة القصوى (${safeTimeoutMs / 1000} ثانية) وتم إيقاف الأمر."
+                }
+                return@withContext false to msg
+            }
+
+            val exitCode = runCatching { process.exitValue() }.getOrDefault(-1)
+            if (exitCode == 0) {
+                true to formatted.ifEmpty { "(تم التنفيذ بنجاح بدون مخرجات نصية)" }
+            } else {
+                val errBody = if (formatted.isNotEmpty()) {
+                    "$formatted\n[رمز الخروج: $exitCode]"
+                } else {
+                    "فشل تنفيذ الأمر (رمز الخروج: $exitCode)."
+                }
+                false to errBody
+            }
+        } catch (ce: CancellationException) {
+            process?.let { terminateProcess(it) }
+            throw ce
         } catch (e: Exception) {
-            false to (e.message ?: "خطأ أثناء تنفيذ الأمر.")
+            process?.let { terminateProcess(it) }
+            false to (e.message ?: "خطأ أثناء تنفيذ الأمر داخل الصدفة المعزولة.")
+        } finally {
+            if (process != null) {
+                activeProcess.compareAndSet(process, null)
+            }
+            _isRunning.value = false
         }
     }
 
-    private fun tokenize(input: String): List<String> {
-        val result = mutableListOf<String>()
-        val current = StringBuilder()
-        var quoteChar: Char? = null
-        for (ch in input) {
-            when {
-                quoteChar != null -> {
-                    if (ch == quoteChar) quoteChar = null
-                    else current.append(ch)
-                }
-                ch == '"' || ch == '\'' -> quoteChar = ch
-                ch.isWhitespace() -> {
-                    if (current.isNotEmpty()) {
-                        result.add(current.toString())
-                        current.clear()
-                    }
-                }
-                else -> current.append(ch)
+    private fun terminateProcess(proc: Process) {
+        runCatching { proc.destroy() }
+        runCatching {
+            if (!proc.waitFor(200L, TimeUnit.MILLISECONDS)) {
+                proc.destroyForcibly()
             }
         }
-        if (current.isNotEmpty()) result.add(current.toString())
-        return result
+    }
+
+    companion object {
+        const val DEFAULT_SHELL_BINARY = "/system/bin/sh"
+        const val DEFAULT_TIMEOUT_MS = 30_000L
+        const val MAX_ALLOWED_TIMEOUT_MS = 120_000L
+        const val DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
+        const val MAX_ALLOWED_OUTPUT_BYTES = 512 * 1024
+
+        private val ROOT_OR_PRIV_ESC_REGEX = Regex(
+            """(^|[\s;&|(`])(su|sudo|magisk|chroot|mount|umount|setenforce)(\s|$|[\s;&|)`])""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val MUTATING_REGEX = Regex(
+            """(^|[\s;&|])(rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|tee|dd|sed\s+-i|unlink)(\s|$)|>|>>""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val DELETION_REGEX = Regex(
+            """(^|[\s;&|(`])(rm|rmdir|unlink|shred|truncate)(\s|$)|find\b.*-delete\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val NETWORK_COMMAND_REGEX = Regex(
+            """(^|[\s;&|(`])(curl|wget|nc|netcat|ncat|ssh|scp|sftp|ftp|telnet|socat|ping|toybox\s+nc|busybox\s+wget|busybox\s+nc)(\s|$)""",
+            RegexOption.IGNORE_CASE
+        )
     }
 }

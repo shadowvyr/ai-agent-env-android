@@ -76,6 +76,14 @@ object PythonCodeSafetyInspector {
         return Regex("""\brun_unit_tests\s*\(|\bunittest\b|\bread_file\s*\(|\blist_files\s*\(|\bassert\b|\bsearch_files\s*\(""").containsMatchIn(stripped)
     }
 
+    fun detectsNetworkSend(code: String): Boolean {
+        val stripped = stripCommentLines(code)
+        return Regex(
+            """\b(urllib|requests|httpx|aiohttp|http\.client|socket|ftplib|smtplib|ssl|urlopen|post\s*\(|put\s*\(|send\s*\()""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(stripped)
+    }
+
     private fun stripCommentLines(code: String): String {
         return code.lineSequence()
             .filterNot { it.trimStart().startsWith("#") }

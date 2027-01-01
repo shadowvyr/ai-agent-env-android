@@ -1,22 +1,23 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
@@ -32,21 +33,26 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -56,6 +62,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -90,6 +97,8 @@ fun ToolsSandboxScreen(
     onRunProjectSearch: () -> Unit,
     onShellInputChange: (String) -> Unit,
     onRunShell: () -> Unit,
+    shellRunning: Boolean = false,
+    onStopShell: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -97,58 +106,76 @@ fun ToolsSandboxScreen(
     var showNewFolderDialog by rememberSaveable { mutableStateOf(false) }
     var showNewProjectDialog by rememberSaveable { mutableStateOf(false) }
 
-    Column(modifier = modifier.fillMaxSize().imePadding()) {
-        // Project Management Bar
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding()
+    ) {
+        // Project Selector Strip (borderless)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FilterChip(
-                        selected = sandboxState.activeProject.isBlank(),
-                        onClick = { onSelectProject("") },
-                        label = { Text("عام") }
+                FilterChip(
+                    selected = sandboxState.activeProject.isBlank(),
+                    onClick = { onSelectProject("") },
+                    label = { Text("عام") },
+                    border = null,
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
                     )
-                    sandboxState.projects.forEach { proj ->
-                        FilterChip(
-                            selected = sandboxState.activeProject == proj.name,
-                            onClick = { onSelectProject(proj.name) },
-                            label = { Text("${proj.name} (${proj.fileCount})") }
+                )
+                sandboxState.projects.forEach { proj ->
+                    FilterChip(
+                        selected = sandboxState.activeProject == proj.name,
+                        onClick = { onSelectProject(proj.name) },
+                        label = { Text("${proj.name} (${proj.fileCount})") },
+                        border = null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
                         )
-                    }
+                    )
                 }
-                IconButton(
-                    onClick = { showNewProjectDialog = true },
-                    modifier = Modifier.testTag("create_project_button")
-                ) {
-                    Icon(Icons.Default.CreateNewFolder, contentDescription = "مشروع جديد")
-                }
-                if (sandboxState.activeProject.isNotBlank()) {
-                    IconButton(onClick = { onDeleteProject(sandboxState.activeProject) }) {
-                        Icon(
-                            Icons.Default.DeleteOutline,
-                            contentDescription = "حذف المشروع النشط",
-                            tint = MaterialTheme.colorScheme.error
-                        )
-                    }
+            }
+            IconButton(
+                onClick = { showNewProjectDialog = true },
+                modifier = Modifier.testTag("create_project_button")
+            ) {
+                Icon(Icons.Default.CreateNewFolder, contentDescription = "مشروع جديد")
+            }
+            if (sandboxState.activeProject.isNotBlank()) {
+                IconButton(onClick = { onDeleteProject(sandboxState.activeProject) }) {
+                    Icon(
+                        Icons.Default.DeleteOutline,
+                        contentDescription = "حذف المشروع النشط",
+                        tint = MaterialTheme.colorScheme.error
+                    )
                 }
             }
         }
 
-        PrimaryScrollableTabRow(selectedTabIndex = selectedTab) {
+        PrimaryScrollableTabRow(
+            selectedTabIndex = selectedTab,
+            containerColor = MaterialTheme.colorScheme.background,
+            divider = {
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                )
+            }
+        ) {
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
@@ -206,8 +233,10 @@ fun ToolsSandboxScreen(
             else -> TerminalSandboxTab(
                 history = sandboxState.shellHistory,
                 input = sandboxState.shellInput,
+                isRunning = shellRunning,
                 onInputChange = onShellInputChange,
-                onRun = onRunShell
+                onRun = onRunShell,
+                onStop = onStopShell
             )
         }
     }
@@ -238,7 +267,7 @@ fun ToolsSandboxScreen(
     if (showNewProjectDialog) {
         SimpleNameDialog(
             title = "إنشاء مشروع جديد",
-            label = "اسم المشروع (بالإنجليزية أو بدون مسافات معقدة)",
+            label = "اسم المشروع",
             defaultVal = "my_project",
             onDismiss = { showNewProjectDialog = false },
             onConfirm = { name ->
@@ -264,8 +293,9 @@ private fun FilesAndCodeEditorTab(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp),
+        contentPadding = PaddingValues(vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             Row(
@@ -273,8 +303,9 @@ private fun FilesAndCodeEditorTab(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Button(
+                FilledTonalButton(
                     onClick = onNewFileClick,
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("new_workspace_file_button")
@@ -283,13 +314,13 @@ private fun FilesAndCodeEditorTab(
                     Spacer(Modifier.width(4.dp))
                     Text("ملف جديد")
                 }
-                OutlinedButton(
+                IconButton(
                     onClick = onNewFolderClick,
                     modifier = Modifier.testTag("new_workspace_folder_button")
                 ) {
                     Icon(Icons.Default.CreateNewFolder, contentDescription = "مجلد جديد")
                 }
-                OutlinedButton(
+                IconButton(
                     onClick = onRefresh,
                     modifier = Modifier.testTag("refresh_files_button")
                 ) {
@@ -304,14 +335,13 @@ private fun FilesAndCodeEditorTab(
                 val isPython = state.selectedFileName.endsWith(".py", ignoreCase = true)
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.large,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+                    shape = RoundedCornerShape(20.dp)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -332,13 +362,13 @@ private fun FilesAndCodeEditorTab(
                             }
                             StatusPill(
                                 text = "$lineCount أسطر",
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                containerColor = MaterialTheme.colorScheme.background,
                                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
 
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                            OutlinedTextField(
+                            TextField(
                                 value = state.selectedFileContent,
                                 onValueChange = onEditorContentChange,
                                 textStyle = TextStyle(
@@ -348,6 +378,13 @@ private fun FilesAndCodeEditorTab(
                                 ),
                                 minLines = 8,
                                 maxLines = 18,
+                                shape = RoundedCornerShape(16.dp),
+                                colors = TextFieldDefaults.colors(
+                                    focusedContainerColor = MaterialTheme.colorScheme.background,
+                                    unfocusedContainerColor = MaterialTheme.colorScheme.background,
+                                    focusedIndicatorColor = Color.Transparent,
+                                    unfocusedIndicatorColor = Color.Transparent
+                                ),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("code_editor_textfield")
@@ -360,6 +397,7 @@ private fun FilesAndCodeEditorTab(
                         ) {
                             Button(
                                 onClick = onSaveActiveFile,
+                                shape = RoundedCornerShape(999.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("save_editor_file_button")
@@ -369,9 +407,10 @@ private fun FilesAndCodeEditorTab(
                                 Text("حفظ التعديل")
                             }
                             if (isPython) {
-                                OutlinedButton(
+                                FilledTonalButton(
                                     onClick = onRunPythonFile,
                                     enabled = !state.pythonRunning,
+                                    shape = RoundedCornerShape(999.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("run_editor_python_button")
@@ -395,14 +434,15 @@ private fun FilesAndCodeEditorTab(
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    shape = RoundedCornerShape(18.dp)
                 ) {
                     Text(
                         text = "المجلد النشط فارغ حالياً. أنشئ ملفاً أو مجلداً أو اطلب من الوكيل بناء مشروعك هنا.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp)
                     )
                 }
             }
@@ -411,17 +451,17 @@ private fun FilesAndCodeEditorTab(
                 val isSelected = state.selectedFileName == item.relativePath
                 Surface(
                     onClick = { if (!item.isDirectory) onOpenFile(item.relativePath) },
-                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-                    )
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                    } else {
+                        MaterialTheme.colorScheme.surface
+                    },
+                    shape = RoundedCornerShape(16.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -433,7 +473,7 @@ private fun FilesAndCodeEditorTab(
                             Icon(
                                 imageVector = if (item.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile,
                                 contentDescription = null,
-                                tint = if (item.isDirectory) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary
+                                tint = MaterialTheme.colorScheme.primary
                             )
                             Column {
                                 Text(text = item.relativePath, style = MaterialTheme.typography.bodyLarge)
@@ -469,20 +509,19 @@ private fun PythonAndTestsTab(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 20.dp),
+        contentPadding = PaddingValues(vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Test Runner Section
         item {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
-                shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                shape = RoundedCornerShape(20.dp)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
@@ -491,13 +530,13 @@ private fun PythonAndTestsTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "مُشغّل اختبارات بايثون (unittest)",
+                            text = "اختبارات بايثون (unittest)",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
                         state.testLastPassed?.let { passed ->
                             StatusPill(
-                                text = if (passed) "نجحت الاختبارات" else "يوجد فشل/أخطاء",
+                                text = if (passed) "نجحت الاختبارات" else "فشل/أخطاء",
                                 containerColor = if (passed) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
                                 contentColor = if (passed) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer
                             )
@@ -509,11 +548,18 @@ private fun PythonAndTestsTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                            OutlinedTextField(
+                            TextField(
                                 value = state.testPattern,
                                 onValueChange = onPatternChange,
-                                label = { Text("Pattern") },
+                                placeholder = { Text("Pattern") },
                                 singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = TextFieldDefaults.colors(
+                                    focusedContainerColor = MaterialTheme.colorScheme.background,
+                                    unfocusedContainerColor = MaterialTheme.colorScheme.background,
+                                    focusedIndicatorColor = Color.Transparent,
+                                    unfocusedIndicatorColor = Color.Transparent
+                                ),
                                 textStyle = TextStyle(fontFamily = JetBrainsMonoFontFamily, fontSize = 13.sp),
                                 modifier = Modifier.weight(1f)
                             )
@@ -521,6 +567,7 @@ private fun PythonAndTestsTab(
                         Button(
                             onClick = onRunTests,
                             enabled = !state.testRunning,
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.testTag("run_tests_button")
                         ) {
                             if (state.testRunning) {
@@ -533,26 +580,25 @@ private fun PythonAndTestsTab(
                         }
                     }
                     if (state.testOutput.isNotBlank()) {
-                        LtrCodeSurface(code = state.testOutput, label = "تقرير unittest الحقيقي")
+                        LtrCodeSurface(code = state.testOutput, label = "تقرير unittest")
                     }
                 }
             }
         }
 
-        // Interactive Python 3.11 Section
         item {
             Text(
-                text = "وحدة تنفيذ Python 3.11 (Chaquopy)",
+                text = "وحدة تنفيذ Python 3.11",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
         }
         item {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                OutlinedTextField(
+                TextField(
                     value = state.pythonCode,
                     onValueChange = onCodeChange,
-                    label = { Text("Python Code") },
+                    placeholder = { Text("Python Code") },
                     textStyle = TextStyle(
                         fontFamily = JetBrainsMonoFontFamily,
                         fontSize = 13.sp,
@@ -560,6 +606,13 @@ private fun PythonAndTestsTab(
                     ),
                     minLines = 6,
                     maxLines = 12,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("python_code_input")
@@ -570,8 +623,10 @@ private fun PythonAndTestsTab(
             Button(
                 onClick = onRunPython,
                 enabled = !state.pythonRunning && state.pythonCode.isNotBlank(),
+                shape = RoundedCornerShape(999.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .height(50.dp)
                     .testTag("run_python_button")
             ) {
                 if (state.pythonRunning) {
@@ -601,8 +656,9 @@ private fun ProjectSearchTab(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp),
+        contentPadding = PaddingValues(vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             Row(
@@ -610,11 +666,18 @@ private fun ProjectSearchTab(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                OutlinedTextField(
+                TextField(
                     value = state.searchQuery,
                     onValueChange = onQueryChange,
-                    placeholder = { Text("ابحث داخل ملفات المشروع النشط...") },
+                    placeholder = { Text("ابحث داخل ملفات المشروع...") },
                     singleLine = true,
+                    shape = RoundedCornerShape(999.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    ),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("project_search_input")
@@ -622,8 +685,10 @@ private fun ProjectSearchTab(
                 Button(
                     onClick = onSearch,
                     enabled = state.searchQuery.isNotBlank() && !state.isSearching,
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(0.dp),
                     modifier = Modifier
-                        .height(52.dp)
+                        .size(50.dp)
                         .testTag("project_search_button")
                 ) {
                     Icon(Icons.Default.Search, contentDescription = "بحث")
@@ -634,18 +699,19 @@ private fun ProjectSearchTab(
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    shape = RoundedCornerShape(18.dp)
                 ) {
                     Text(
                         text = if (state.searchQuery.isBlank()) {
-                            "أدخل كلمة أو اسم دالة للبحث داخل جميع الملفات النصية والبرمجية في المشروع النشط."
+                            "أدخل كلمة أو اسم دالة للبحث داخل جميع الملفات في المشروع النشط."
                         } else {
                             "لا توجد نتائج مطابقة."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp)
                     )
                 }
             }
@@ -654,13 +720,12 @@ private fun ProjectSearchTab(
                 Surface(
                     onClick = { onOpenHitFile(hit.relativePath) },
                     color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    shape = RoundedCornerShape(16.dp)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
+                            .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
@@ -688,26 +753,47 @@ private fun ProjectSearchTab(
 private fun TerminalSandboxTab(
     history: List<String>,
     input: String,
+    isRunning: Boolean,
     onInputChange: (String) -> Unit,
-    onRun: () -> Unit
+    onRun: () -> Unit,
+    onStop: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "الطرفية المقيدة (Sandboxed Shell)",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "الطرفية المعزولة (/system/bin/sh)",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            StatusPill(
+                text = if (isRunning) "قيد التشغيل..." else "بدون root • 30ث • 64KB",
+                containerColor = if (isRunning) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+                contentColor = if (isRunning) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+        }
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             item {
-                LtrCodeSurface(code = history.joinToString("\n"), label = "/workspace")
+                LtrCodeSurface(code = history.joinToString("\n"), label = "/system/bin/sh • workspace")
             }
         }
         Row(
@@ -716,24 +802,52 @@ private fun TerminalSandboxTab(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                OutlinedTextField(
+                TextField(
                     value = input,
                     onValueChange = onInputChange,
-                    placeholder = { Text("ls | pwd | cat file | help") },
+                    placeholder = { Text("ls -la | cat file.txt | grep ... | env") },
                     singleLine = true,
+                    enabled = !isRunning,
+                    shape = RoundedCornerShape(999.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    ),
                     textStyle = TextStyle(fontFamily = JetBrainsMonoFontFamily, fontSize = 13.sp),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("shell_command_input")
                 )
             }
-            Button(
-                onClick = onRun,
-                enabled = input.isNotBlank(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                modifier = Modifier.testTag("run_shell_button")
-            ) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "تنفيذ الأمر")
+            if (isRunning) {
+                Button(
+                    onClick = onStop,
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(0.dp),
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .size(50.dp)
+                        .testTag("stop_shell_button")
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = "إيقاف الأمر")
+                }
+            } else {
+                Button(
+                    onClick = onRun,
+                    enabled = input.isNotBlank(),
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier
+                        .size(50.dp)
+                        .testTag("run_shell_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "تنفيذ الأمر")
+                }
             }
         }
     }
@@ -749,6 +863,7 @@ private fun NewWorkspaceFileDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
         title = { Text("إنشاء ملف في المشروع") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -772,7 +887,8 @@ private fun NewWorkspaceFileDialog(
         },
         confirmButton = {
             Button(
-                onClick = { if (fileName.isNotBlank()) onConfirm(fileName.trim(), fileContent) }
+                onClick = { if (fileName.isNotBlank()) onConfirm(fileName.trim(), fileContent) },
+                shape = RoundedCornerShape(999.dp)
             ) {
                 Text("حفظ")
             }
@@ -794,6 +910,7 @@ private fun SimpleNameDialog(
     var text by rememberSaveable { mutableStateOf(defaultVal) }
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
         title = { Text(title) },
         text = {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
@@ -807,7 +924,10 @@ private fun SimpleNameDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { if (text.isNotBlank()) onConfirm(text.trim()) }) {
+            Button(
+                onClick = { if (text.isNotBlank()) onConfirm(text.trim()) },
+                shape = RoundedCornerShape(999.dp)
+            ) {
                 Text("تأكيد")
             }
         },

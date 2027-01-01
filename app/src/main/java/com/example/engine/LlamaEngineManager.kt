@@ -4,8 +4,13 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.example.core.database.AgentRepository
+import com.example.core.database.BenchmarkResultEntity
 import com.example.core.database.ModelEntity
 import com.example.service.ModelRuntimeService
+import com.example.core.model.AgentTaskNotificationState
+import com.example.core.model.BenchmarkAccelerator
+import com.example.core.model.BenchmarkSingleRunResult
+import com.example.core.model.BenchmarkStatsCalculator
 import com.example.core.model.CompatibilityStatus
 import com.example.core.model.EnginePhase
 import com.example.core.model.EngineRuntimeState
@@ -13,16 +18,24 @@ import com.example.core.model.NativeEngineAvailability
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface EngineStreamEvent {
     data class Token(val text: String) : EngineStreamEvent
@@ -30,16 +43,40 @@ sealed interface EngineStreamEvent {
     data class Failed(val reason: String) : EngineStreamEvent
 }
 
+sealed interface BenchmarkExecutionEvent {
+    data class LoadingModel(val status: String) : BenchmarkExecutionEvent
+    data class ModelLoaded(val loadTimeMs: Long) : BenchmarkExecutionEvent
+    data class RunStarted(val runIndex: Int, val totalRuns: Int) : BenchmarkExecutionEvent
+    data class RunProgress(
+        val runIndex: Int,
+        val totalRuns: Int,
+        val decodedTokens: Int,
+        val totalDecodeTokens: Int,
+        val peakRssMb: Long
+    ) : BenchmarkExecutionEvent
+    data class RunCompleted(val run: BenchmarkSingleRunResult, val totalRuns: Int) : BenchmarkExecutionEvent
+    data class Completed(val entity: BenchmarkResultEntity) : BenchmarkExecutionEvent
+    data class Cancelled(val reason: String, val thermalSevere: Boolean = false) : BenchmarkExecutionEvent
+    data class Failed(val reason: String) : BenchmarkExecutionEvent
+}
+
 class LlamaEngineManager(
     private val context: Context,
-    private val repository: AgentRepository
+    private val repository: AgentRepository,
+    val thermalMonitor: ThermalMonitor = ThermalMonitor(context)
 ) {
     private val engineMutex = Mutex()
+    private val jsonSerializer = Json { ignoreUnknownKeys = true }
     private var nativeHandle: Long = 0L
+    @Volatile
+    private var activeBenchmarkHandle: Long = 0L
     private var loadedModel: ModelEntity? = null
 
     private val _runtimeState = MutableStateFlow(refreshInitialState())
     val runtimeState: StateFlow<EngineRuntimeState> = _runtimeState.asStateFlow()
+
+    private val _taskNotificationState = MutableStateFlow<AgentTaskNotificationState?>(null)
+    val taskNotificationState: StateFlow<AgentTaskNotificationState?> = _taskNotificationState.asStateFlow()
 
     private fun refreshInitialState(): EngineRuntimeState {
         LlamaJniBridge.initializeForApp(context)
@@ -70,6 +107,22 @@ class LlamaEngineManager(
 
     fun setForegroundServiceActive(active: Boolean) {
         _runtimeState.update { it.copy(foregroundServiceActive = active) }
+    }
+
+    fun updateTaskNotificationState(state: AgentTaskNotificationState?) {
+        _taskNotificationState.value = state
+        if (state != null && state.isActive) {
+            runCatching {
+                val serviceIntent = Intent(context, ModelRuntimeService::class.java).apply {
+                    action = ModelRuntimeService.ACTION_UPDATE_TASK_PROGRESS
+                }
+                ContextCompat.startForegroundService(context, serviceIntent)
+            }
+        }
+    }
+
+    fun clearTaskNotificationState() {
+        _taskNotificationState.value = null
     }
 
     fun clearRuntimeNotice() {
@@ -467,15 +520,381 @@ class LlamaEngineManager(
         if (h != 0L && LlamaJniBridge.availability == NativeEngineAvailability.AVAILABLE) {
             LlamaJniBridge.nativeAbortGeneration(h)
         }
+        val bh = activeBenchmarkHandle
+        if (bh != 0L && LlamaJniBridge.availability == NativeEngineAvailability.AVAILABLE) {
+            LlamaJniBridge.nativeAbortGeneration(bh)
+        }
     }
 
     fun activeModelEntity(): ModelEntity? = loadedModel
+
+    fun runModelBenchmark(
+        model: ModelEntity,
+        accelerator: BenchmarkAccelerator,
+        contextTokens: Int,
+        prefillTokens: Int,
+        decodeTokens: Int,
+        runCount: Int,
+        flashAttention: Boolean,
+        kvCacheQ8: Boolean,
+        cancelSignal: AtomicBoolean
+    ): Flow<BenchmarkExecutionEvent> = callbackFlow {
+        val emitBlocking: (BenchmarkExecutionEvent) -> Unit = { event ->
+            trySend(event)
+        }
+
+        if (thermalMonitor.isSevereOrHigher()) {
+            val snap = thermalMonitor.currentSnapshot()
+            emitBlocking(
+                BenchmarkExecutionEvent.Cancelled(
+                    reason = "لا يمكن بدء قياس الأداء: حرارة الجهاز وصلت إلى مستوى حرج (${snap.arabicLabel}).",
+                    thermalSevere = true
+                )
+            )
+            close()
+            return@callbackFlow
+        }
+
+        val file = File(model.localPath)
+        if (!file.exists()) {
+            emitBlocking(BenchmarkExecutionEvent.Failed("ملف النموذج غير موجود على الجهاز: ${model.fileName}"))
+            close()
+            return@callbackFlow
+        }
+
+        if (LlamaJniBridge.availability != NativeEngineAvailability.AVAILABLE) {
+            emitBlocking(BenchmarkExecutionEvent.Failed("محرك llama.cpp الأصيل غير متاح: ${LlamaJniBridge.statusDescription}"))
+            close()
+            return@callbackFlow
+        }
+
+        val safeCtx = contextTokens.coerceIn(512, GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
+        if (prefillTokens + decodeTokens > safeCtx) {
+            emitBlocking(
+                BenchmarkExecutionEvent.Failed(
+                    "مجموع Prefill ($prefillTokens) + Decode ($decodeTokens) يتجاوز حجم السياق ($safeCtx)."
+                )
+            )
+            close()
+            return@callbackFlow
+        }
+
+        if (accelerator == BenchmarkAccelerator.GPU) {
+            val vulkanReady = runCatching {
+                LlamaJniBridge.nativeSupportsGpuOffload() && LlamaJniBridge.nativeIsVulkanDeviceAvailable()
+            }.getOrDefault(false)
+            if (!vulkanReady) {
+                emitBlocking(
+                    BenchmarkExecutionEvent.Failed(
+                        "تعذّر تشغيل القياس على GPU (Vulkan): محرك llama.cpp مبني حالياً بدون Vulkan GPU (GGML_VULKAN=OFF) أو لا يتوفر جهاز Vulkan مدعوم على المعالج. لن يتم استبداله بـ CPU."
+                    )
+                )
+                close()
+                return@callbackFlow
+            }
+        }
+
+        engineMutex.withLock {
+            refreshDeviceMemory()
+            if (nativeHandle != 0L) {
+                _runtimeState.update { it.copy(phase = EnginePhase.UNLOADING) }
+                LlamaJniBridge.nativeAbortGeneration(nativeHandle)
+                LlamaJniBridge.nativeUnloadModel(nativeHandle)
+                nativeHandle = 0L
+                loadedModel = null
+                runCatching { context.stopService(Intent(context, ModelRuntimeService::class.java)) }
+            }
+
+            val targetThreads = if (accelerator == BenchmarkAccelerator.CPU) {
+                4
+            } else {
+                Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+            }
+            val targetGpuLayers = if (accelerator == BenchmarkAccelerator.GPU) 99 else 0
+            val requireGpu = (accelerator == BenchmarkAccelerator.GPU)
+
+            emitBlocking(
+                BenchmarkExecutionEvent.LoadingModel(
+                    if (requireGpu) "جاري تحميل النموذج ونقل الطبقات إلى Vulkan GPU..."
+                    else "جاري تحميل النموذج على معالج CPU (0 طبقات • 4 خيوط)..."
+                )
+            )
+
+            _runtimeState.update {
+                it.copy(
+                    phase = EnginePhase.LOADING,
+                    activeModelId = model.id,
+                    activeModelName = "${model.displayName} (Benchmark)",
+                    activeContextTokens = safeCtx,
+                    activeThreads = targetThreads,
+                    foregroundServiceActive = false
+                )
+            }
+
+            val thermalAborted = AtomicBoolean(false)
+            val unregisterThermal = thermalMonitor.observeSevereStatus {
+                thermalAborted.set(true)
+                cancelSignal.set(true)
+                val h = activeBenchmarkHandle
+                if (h != 0L) {
+                    LlamaJniBridge.nativeAbortGeneration(h)
+                }
+            }
+
+            var benchHandle = 0L
+            try {
+                val loadStartNs = System.nanoTime()
+                benchHandle = LlamaJniBridge.nativeLoadModelForBenchmark(
+                    modelPath = model.localPath,
+                    contextTokens = safeCtx,
+                    threadCount = targetThreads,
+                    gpuLayers = targetGpuLayers,
+                    requireGpuOffload = requireGpu,
+                    useMmap = true,
+                    flashAttention = flashAttention,
+                    kvCacheQ8 = kvCacheQ8
+                )
+                val loadTimeMs = ((System.nanoTime() - loadStartNs) / 1_000_000L).coerceAtLeast(1L)
+
+                if (benchHandle == 0L) {
+                    val nativeErr = runCatching { LlamaJniBridge.nativeGetLastError() }.getOrDefault("")
+                    val reason = if (requireGpu) {
+                        nativeErr.ifBlank { "فشل نقل طبقات النموذج إلى Vulkan GPU." }
+                    } else {
+                        nativeErr.ifBlank { "فشل تحميل النموذج على CPU لإجراء القياس." }
+                    }
+                    _runtimeState.update {
+                        it.copy(phase = EnginePhase.ERROR, activeModelId = null, activeModelName = null)
+                    }
+                    emitBlocking(BenchmarkExecutionEvent.Failed(reason))
+                    return@withLock
+                }
+
+                activeBenchmarkHandle = benchHandle
+                val actualCtx = runCatching { LlamaJniBridge.nativeGetContextLength(benchHandle) }
+                    .getOrDefault(safeCtx).takeIf { it > 0 } ?: safeCtx
+                val faActive = runCatching { LlamaJniBridge.nativeIsFlashAttentionActive(benchHandle) }.getOrDefault(false)
+                val kvQ8Active = runCatching { LlamaJniBridge.nativeIsKvCacheQuantized(benchHandle) }.getOrDefault(false)
+
+                _runtimeState.update {
+                    it.copy(
+                        phase = EnginePhase.GENERATING,
+                        activeContextTokens = actualCtx,
+                        activeThreads = targetThreads,
+                        flashAttentionActive = faActive,
+                        kvCacheQ8Active = kvQ8Active,
+                        generatedTokensCount = 0
+                    )
+                }
+
+                emitBlocking(BenchmarkExecutionEvent.ModelLoaded(loadTimeMs))
+
+                val completedRuns = mutableListOf<BenchmarkSingleRunResult>()
+                var fatalError: String? = null
+                var abortedReason: String? = null
+
+                for (runIdx in 1..runCount) {
+                    currentCoroutineContext().ensureActive()
+                    if (thermalAborted.get() || thermalMonitor.isSevereOrHigher()) {
+                        thermalAborted.set(true)
+                        abortedReason = "تم إيقاف قياس الأداء تلقائياً لأن حرارة الجهاز وصلت إلى مستوى حرج (SEVERE)."
+                        break
+                    }
+                    if (cancelSignal.get()) {
+                        abortedReason = "تم إلغاء قياس الأداء بناءً على طلب المستخدم."
+                        break
+                    }
+
+                    emitBlocking(BenchmarkExecutionEvent.RunStarted(runIdx, runCount))
+
+                    var runError: String? = null
+                    var runCancelled = false
+                    var singleResult: BenchmarkSingleRunResult? = null
+
+                    LlamaJniBridge.nativeRunBenchmark(
+                        handle = benchHandle,
+                        prefillTokens = prefillTokens,
+                        decodeTokens = decodeTokens,
+                        callback = object : BenchmarkJniCallback {
+                            override fun onBenchmarkProgress(
+                                decodedTokens: Int,
+                                totalDecodeTokens: Int,
+                                peakRssMb: Long
+                            ) {
+                                if (thermalMonitor.isSevereOrHigher()) {
+                                    thermalAborted.set(true)
+                                    cancelSignal.set(true)
+                                    LlamaJniBridge.nativeAbortGeneration(benchHandle)
+                                    return
+                                }
+                                if (cancelSignal.get()) {
+                                    LlamaJniBridge.nativeAbortGeneration(benchHandle)
+                                    return
+                                }
+                                _runtimeState.update { st ->
+                                    st.copy(
+                                        generatedTokensCount = decodedTokens,
+                                        processRamMb = if (peakRssMb > 0L) peakRssMb else st.processRamMb
+                                    )
+                                }
+                                emitBlocking(
+                                    BenchmarkExecutionEvent.RunProgress(
+                                        runIndex = runIdx,
+                                        totalRuns = runCount,
+                                        decodedTokens = decodedTokens,
+                                        totalDecodeTokens = totalDecodeTokens,
+                                        peakRssMb = peakRssMb
+                                    )
+                                )
+                            }
+
+                            override fun onBenchmarkCompleted(
+                                prefillTps: Double,
+                                decodeTps: Double,
+                                ttftMs: Double,
+                                peakRssMb: Long,
+                                prefillMs: Double,
+                                decodeMs: Double
+                            ) {
+                                val resolvedRss = if (peakRssMb > 0L) peakRssMb else LlamaJniBridge.queryProcessRssMb()
+                                singleResult = BenchmarkSingleRunResult(
+                                    runIndex = runIdx,
+                                    prefillTokens = prefillTokens,
+                                    decodeTokens = decodeTokens,
+                                    prefillDurationMs = prefillMs,
+                                    decodeDurationMs = decodeMs,
+                                    prefillTokensPerSec = prefillTps,
+                                    decodeTokensPerSec = decodeTps,
+                                    ttftMs = ttftMs,
+                                    peakRamMb = resolvedRss
+                                )
+                                _runtimeState.update { st ->
+                                    st.copy(
+                                        lastTokensPerSecond = decodeTps.toFloat(),
+                                        processRamMb = if (resolvedRss > 0L) resolvedRss else st.processRamMb
+                                    )
+                                }
+                            }
+
+                            override fun onBenchmarkCancelled() {
+                                runCancelled = true
+                            }
+
+                            override fun onBenchmarkError(errorMessage: String) {
+                                runError = errorMessage
+                            }
+                        }
+                    )
+
+                    if (thermalAborted.get() || thermalMonitor.isSevereOrHigher()) {
+                        thermalAborted.set(true)
+                        abortedReason = "تم إيقاف قياس الأداء تلقائياً لأن حرارة الجهاز وصلت إلى مستوى حرج (SEVERE)."
+                        break
+                    }
+                    if (runCancelled || cancelSignal.get()) {
+                        abortedReason = "تم إلغاء قياس الأداء أثناء التوليد."
+                        break
+                    }
+                    if (!runError.isNullOrBlank()) {
+                        fatalError = runError
+                        break
+                    }
+                    val captured = singleResult
+                    if (captured == null) {
+                        fatalError = "لم يكتمل التشغيل #$runIdx بالصورة المتوقعة."
+                        break
+                    }
+                    completedRuns.add(captured)
+                    emitBlocking(BenchmarkExecutionEvent.RunCompleted(captured, runCount))
+                }
+
+                when {
+                    abortedReason != null -> {
+                        emitBlocking(BenchmarkExecutionEvent.Cancelled(abortedReason, thermalSevere = thermalAborted.get()))
+                    }
+                    fatalError != null -> {
+                        emitBlocking(BenchmarkExecutionEvent.Failed(fatalError))
+                    }
+                    completedRuns.isNotEmpty() -> {
+                        val summary = BenchmarkStatsCalculator.summarize(completedRuns)
+                        val entity = BenchmarkResultEntity(
+                            id = UUID.randomUUID().toString(),
+                            modelId = model.id,
+                            modelName = model.displayName,
+                            accelerator = accelerator.id,
+                            contextTokens = actualCtx,
+                            prefillTokens = prefillTokens,
+                            decodeTokens = decodeTokens,
+                            runCount = completedRuns.size,
+                            modelLoadTimeMs = loadTimeMs,
+                            avgPrefillTps = summary.prefillTps.average,
+                            minPrefillTps = summary.prefillTps.min,
+                            maxPrefillTps = summary.prefillTps.max,
+                            avgDecodeTps = summary.decodeTps.average,
+                            minDecodeTps = summary.decodeTps.min,
+                            maxDecodeTps = summary.decodeTps.max,
+                            avgTtftMs = summary.ttftMs.average,
+                            minTtftMs = summary.ttftMs.min,
+                            maxTtftMs = summary.ttftMs.max,
+                            avgPeakRamMb = summary.peakRamMb.average,
+                            minPeakRamMb = summary.peakRamMb.min.toLong(),
+                            maxPeakRamMb = summary.peakRamMb.max.toLong(),
+                            runsJson = jsonSerializer.encodeToString(completedRuns)
+                        )
+                        repository.saveBenchmarkResult(entity)
+                        emitBlocking(BenchmarkExecutionEvent.Completed(entity))
+                    }
+                    else -> {
+                        emitBlocking(BenchmarkExecutionEvent.Failed("لم تُسجّل أي نتائج خلال القياس."))
+                    }
+                }
+            } catch (ce: CancellationException) {
+                emitBlocking(
+                    BenchmarkExecutionEvent.Cancelled(
+                        reason = if (thermalAborted.get()) {
+                            "تم إيقاف قياس الأداء تلقائياً لأن حرارة الجهاز وصلت إلى مستوى حرج (SEVERE)."
+                        } else {
+                            "تم إلغاء قياس الأداء."
+                        },
+                        thermalSevere = thermalAborted.get()
+                    )
+                )
+            } finally {
+                unregisterThermal()
+                if (benchHandle != 0L) {
+                    LlamaJniBridge.nativeAbortGeneration(benchHandle)
+                    LlamaJniBridge.nativeUnloadModel(benchHandle)
+                }
+                activeBenchmarkHandle = 0L
+                refreshDeviceMemory()
+                _runtimeState.update {
+                    it.copy(
+                        phase = EnginePhase.IDLE,
+                        activeModelId = null,
+                        activeModelName = null,
+                        flashAttentionActive = false,
+                        kvCacheQ8Active = false,
+                        generatedTokensCount = 0
+                    )
+                }
+            }
+        }
+        close()
+        awaitClose {
+            val bh = activeBenchmarkHandle
+            if (bh != 0L) {
+                LlamaJniBridge.nativeAbortGeneration(bh)
+            }
+        }
+    }.flowOn(Dispatchers.IO)
 
     fun streamCompletion(
         systemPrompt: String,
         messages: List<PromptMessage>,
         temperature: Float,
-        maxTokens: Int = 768
+        maxTokens: Int = 768,
+        grammar: String? = null,
+        grammarRoot: String = "root"
     ): Flow<EngineStreamEvent> = callbackFlow {
         val currentHandle = nativeHandle
         val model = loadedModel
@@ -511,17 +930,11 @@ class LlamaEngineManager(
                     )
                 }
                 try {
-                    LlamaJniBridge.nativeGenerateCompletion(
-                        handle = currentHandle,
-                        formattedPrompt = formattedPrompt,
-                        stopTokens = stopTokens,
-                        temperature = temperature,
-                        maxTokens = maxTokens,
-                        callback = object : TokenStreamCallback {
-                            override fun onToken(token: String) {
-                                accumulator.append(token)
-                                trySend(EngineStreamEvent.Token(token))
-                            }
+                    val callbackImpl = object : TokenStreamCallback {
+                        override fun onToken(token: String) {
+                            accumulator.append(token)
+                            trySend(EngineStreamEvent.Token(token))
+                        }
 
                             override fun onProgress(
                                 tokensGenerated: Int,
@@ -572,13 +985,33 @@ class LlamaEngineManager(
                                 )
                             }
 
-                            override fun onError(errorMessage: String) {
-                                refreshDeviceMemory()
-                                _runtimeState.update { it.copy(phase = EnginePhase.READY) }
-                                trySend(EngineStreamEvent.Failed(errorMessage))
-                            }
+                        override fun onError(errorMessage: String) {
+                            refreshDeviceMemory()
+                            _runtimeState.update { it.copy(phase = EnginePhase.READY) }
+                            trySend(EngineStreamEvent.Failed(errorMessage))
                         }
-                    )
+                    }
+                    if (!grammar.isNullOrBlank()) {
+                        LlamaJniBridge.nativeGenerateCompletionWithGrammar(
+                            handle = currentHandle,
+                            formattedPrompt = formattedPrompt,
+                            stopTokens = stopTokens,
+                            temperature = temperature,
+                            maxTokens = maxTokens,
+                            grammarStr = grammar,
+                            grammarRoot = grammarRoot.ifBlank { "root" },
+                            callback = callbackImpl
+                        )
+                    } else {
+                        LlamaJniBridge.nativeGenerateCompletion(
+                            handle = currentHandle,
+                            formattedPrompt = formattedPrompt,
+                            stopTokens = stopTokens,
+                            temperature = temperature,
+                            maxTokens = maxTokens,
+                            callback = callbackImpl
+                        )
+                    }
                 } catch (ce: CancellationException) {
                     LlamaJniBridge.nativeAbortGeneration(currentHandle)
                     _runtimeState.update { it.copy(phase = EnginePhase.READY) }

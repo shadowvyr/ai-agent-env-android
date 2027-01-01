@@ -9,6 +9,7 @@ import com.example.agent.AgentOrchestrator
 import com.example.core.database.AgentMemoryEntity
 import com.example.core.database.AgentRepository
 import com.example.core.database.AgentTaskRunEntity
+import com.example.core.database.BenchmarkResultEntity
 import com.example.core.database.ChatMessageEntity
 import com.example.core.database.ConversationSessionEntity
 import com.example.core.database.EngineSettings
@@ -17,6 +18,8 @@ import com.example.core.database.ToolAuditLogEntity
 import com.example.core.database.ToolPermissionPolicyEntity
 import com.example.core.model.AgentLiveTelemetry
 import com.example.core.model.AgentStep
+import com.example.core.model.BenchmarkAccelerator
+import com.example.core.model.BenchmarkSingleRunResult
 import com.example.core.model.CompatibilityStatus
 import com.example.core.model.EngineRuntimeState
 import com.example.core.model.MemoryCategory
@@ -28,11 +31,19 @@ import com.example.core.model.ToolKind
 import com.example.core.model.ToolPermissionMode
 import com.example.core.model.WorkspaceAttachment
 import com.example.di.AppContainer
+import com.example.engine.BenchmarkExecutionEvent
 import com.example.engine.GgufInspector
 import com.example.engine.ImportResult
+import com.example.engine.ThermalSnapshot
+import com.example.eval.AgentEvalSuite
+import com.example.eval.AgentEvalTaskStatus
+import com.example.eval.AgentEvalUiState
+import com.example.skills.SkillDefinition
 import com.example.tools.ProjectSearchHit
 import com.example.tools.ProjectSummary
 import com.example.tools.WorkspaceFileItem
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.serialization.encodeToString
@@ -82,7 +93,7 @@ data class SandboxUiState(
     val testRunning: Boolean = false,
     val testLastPassed: Boolean? = null,
     val shellInput: String = "",
-    val shellHistory: List<String> = listOf("مرحبًا بك في الطرفية المقيدة (/workspace). اكتب help لعرض الأوامر المتاحة."),
+    val shellHistory: List<String> = listOf("طرفية /system/bin/sh معزولة داخل مجلد التطبيق (بدون root • مهلة 30 ثانية • حد مخرجات 64KB)."),
     val workspaceFiles: List<WorkspaceFileItem> = emptyList(),
     val selectedFileName: String? = null,
     val selectedFileContent: String = "",
@@ -92,6 +103,42 @@ data class SandboxUiState(
     val isSearching: Boolean = false
 )
 
+data class BenchmarkUiState(
+    val selectedModelId: String? = null,
+    val accelerator: BenchmarkAccelerator = BenchmarkAccelerator.CPU,
+    val prefillTokens: Int = DEFAULT_PREFILL,
+    val prefillInput: String = DEFAULT_PREFILL.toString(),
+    val decodeTokens: Int = DEFAULT_DECODE,
+    val decodeInput: String = DEFAULT_DECODE.toString(),
+    val runCount: Int = DEFAULT_RUNS,
+    val runCountInput: String = DEFAULT_RUNS.toString(),
+    val isRunning: Boolean = false,
+    val statusMessage: String = "",
+    val currentRunIndex: Int = 0,
+    val currentDecodedTokens: Int = 0,
+    val progressFraction: Float = 0f,
+    val modelLoadTimeMs: Long? = null,
+    val livePeakRamMb: Long = 0L,
+    val liveCompletedRuns: List<BenchmarkSingleRunResult> = emptyList(),
+    val errorMessage: String? = null,
+    val thermalSnapshot: ThermalSnapshot = ThermalSnapshot(0, "طبيعية", false),
+    val stoppedByThermal: Boolean = false,
+    val activeViewingResult: BenchmarkResultEntity? = null,
+    val showResultsDialog: Boolean = false
+) {
+    companion object {
+        const val MIN_PREFILL = 16
+        const val MAX_PREFILL = 4000
+        const val DEFAULT_PREFILL = 256
+        const val MIN_DECODE = 16
+        const val MAX_DECODE = 1024
+        const val DEFAULT_DECODE = 256
+        const val MIN_RUNS = 1
+        const val MAX_RUNS = 10
+        const val DEFAULT_RUNS = 3
+    }
+}
+
 class AgentEnvironmentViewModel(
     private val container: AppContainer
 ) : ViewModel() {
@@ -100,13 +147,21 @@ class AgentEnvironmentViewModel(
     private val settingsStore = container.settingsStore
     private val gatekeeper = container.gatekeeper
     private val engineManager = container.engineManager
+    private val thermalMonitor = container.thermalMonitor
     private val toolManager = container.toolManager
     private val attachmentIntake = container.attachmentIntakeManager
+    private val skillRepository = container.skillRepository
     private val orchestrator: AgentOrchestrator = container.agentOrchestrator
+    private val agentEvalRunner = container.agentEvalRunner
     private val jsonSerializer = Json { ignoreUnknownKeys = true }
 
     val models: StateFlow<List<ModelEntity>> = repository.models
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val skills: StateFlow<List<SkillDefinition>> = skillRepository.skills
+
+    private val _selectedSkillId = MutableStateFlow<String?>(null)
+    val selectedSkillId: StateFlow<String?> = _selectedSkillId.asStateFlow()
 
     val sessions: StateFlow<List<ConversationSessionEntity>> = repository.sessions
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -128,6 +183,7 @@ class AgentEnvironmentViewModel(
 
     val runtimeState: StateFlow<EngineRuntimeState> = engineManager.runtimeState
     val pendingPermission: StateFlow<PendingPermissionRequest?> = gatekeeper.pendingRequest
+    val shellRunning: StateFlow<Boolean> = toolManager.shellTool.isRunning
 
     private val _activeSessionId = MutableStateFlow(AgentRepository.DEFAULT_SESSION_ID)
     val activeSessionId: StateFlow<String> = _activeSessionId.asStateFlow()
@@ -140,6 +196,11 @@ class AgentEnvironmentViewModel(
     val messages: StateFlow<List<ChatMessageEntity>> = _activeSessionId
         .flatMapLatest { sid -> repository.observeMessages(sid) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val pausedTaskForSession: StateFlow<AgentTaskRunEntity?> = _activeSessionId
+        .flatMapLatest { sid -> repository.observeLatestPausedTask(sid) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
@@ -174,10 +235,24 @@ class AgentEnvironmentViewModel(
     private val _sandboxState = MutableStateFlow(SandboxUiState())
     val sandboxState: StateFlow<SandboxUiState> = _sandboxState.asStateFlow()
 
+    val benchmarkResults: StateFlow<List<BenchmarkResultEntity>> = repository.benchmarkResults
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _benchmarkState = MutableStateFlow(
+        BenchmarkUiState(thermalSnapshot = thermalMonitor.currentSnapshot())
+    )
+    val benchmarkState: StateFlow<BenchmarkUiState> = _benchmarkState.asStateFlow()
+
+    private val _agentEvalState = MutableStateFlow(AgentEvalUiState())
+    val agentEvalState: StateFlow<AgentEvalUiState> = _agentEvalState.asStateFlow()
+
     private val _snackMessages = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackMessages: SharedFlow<String> = _snackMessages.asSharedFlow()
 
     private var activeGenerationJob: Job? = null
+    private var activeBenchmarkJob: Job? = null
+    private var activeAgentEvalJob: Job? = null
+    private val benchmarkCancelSignal = AtomicBoolean(false)
 
     init {
         viewModelScope.launch {
@@ -198,6 +273,27 @@ class AgentEnvironmentViewModel(
                 if (!notice.isNullOrBlank()) {
                     _snackMessages.tryEmit(notice)
                     engineManager.clearRuntimeNotice()
+                }
+            }
+        }
+        viewModelScope.launch {
+            models.collect { list ->
+                val currentSel = _benchmarkState.value.selectedModelId
+                if (currentSel == null || list.none { it.id == currentSel }) {
+                    val preferred = runtimeState.value.activeModelId
+                        ?.takeIf { id -> list.any { it.id == id } }
+                        ?: list.firstOrNull()?.id
+                    _benchmarkState.update { it.copy(selectedModelId = preferred) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            benchmarkResults.collect { list ->
+                val currentViewing = _benchmarkState.value.activeViewingResult
+                if (currentViewing == null && list.isNotEmpty()) {
+                    _benchmarkState.update { it.copy(activeViewingResult = list.first()) }
+                } else if (currentViewing != null && list.none { it.id == currentViewing.id }) {
+                    _benchmarkState.update { it.copy(activeViewingResult = list.firstOrNull()) }
                 }
             }
         }
@@ -364,6 +460,10 @@ class AgentEnvironmentViewModel(
     }
 
     fun verifyModel(model: ModelEntity) {
+        if (_benchmarkState.value.isRunning) {
+            _snackMessages.tryEmit("لا يمكن اختبار نموذج أثناء قياس الأداء.")
+            return
+        }
         if (_verifyingModelId.value != null) return
         viewModelScope.launch {
             _verifyingModelId.value = model.id
@@ -386,6 +486,10 @@ class AgentEnvironmentViewModel(
     }
 
     fun loadOrSwitchModel(model: ModelEntity) {
+        if (_benchmarkState.value.isRunning) {
+            _snackMessages.tryEmit("لا يمكن تحميل أو تبديل النموذج أثناء قياس الأداء.")
+            return
+        }
         viewModelScope.launch {
             val currentSettings = settings.value
             val result = engineManager.loadOrSwitchModel(
@@ -407,6 +511,10 @@ class AgentEnvironmentViewModel(
     }
 
     fun unloadCurrentModel() {
+        if (_benchmarkState.value.isRunning) {
+            _snackMessages.tryEmit("استخدم زر إلغاء القياس لإيقاف التشغيل الحالي.")
+            return
+        }
         viewModelScope.launch {
             engineManager.unloadCurrentModel("تم إيقاف النموذج وتحرير الذاكرة.")
         }
@@ -525,12 +633,18 @@ class AgentEnvironmentViewModel(
     }
 
     fun sendPrompt(rawText: String) {
+        if (_benchmarkState.value.isRunning) {
+            _snackMessages.tryEmit("المحادثة معطّلة مؤقتاً أثناء قياس أداء النموذج.")
+            return
+        }
         val attachmentsToSend = _pendingAttachments.value
         val text = rawText.trim().ifEmpty {
             if (attachmentsToSend.isNotEmpty()) "حلّل المرفقات المرسلة ونفّذ المطلوب." else ""
         }
         if (text.isEmpty() || _isBusy.value) return
 
+        val explicitSkillId = _selectedSkillId.value
+        _selectedSkillId.value = null
         _pendingAttachments.value = emptyList()
 
         activeGenerationJob = viewModelScope.launch {
@@ -545,86 +659,196 @@ class AgentEnvironmentViewModel(
                 content = text,
                 attachmentsJson = serializedAttachments
             )
-            _isBusy.value = true
-            _streamingDraft.value = ""
-            _isModelThinking.value = false
             _liveAgentSteps.value = emptyList()
             _agentTelemetry.value = null
             _lastProducedFiles.value = emptyList()
 
             val currentSettings = settings.value
-
-            // Batch streaming tokens: flush to StateFlow at most every ~50ms
-            // instead of recomposing the whole chat on every single token.
-            val pendingDelta = StringBuilder()
-            var lastFlushMs = 0L
-            fun flushStreamingDraft(force: Boolean = false) {
-                val now = System.currentTimeMillis()
-                if (!force && pendingDelta.isEmpty()) return
-                if (!force && now - lastFlushMs < 50L) return
-                if (pendingDelta.isNotEmpty()) {
-                    _streamingDraft.update { it + pendingDelta.toString() }
-                    pendingDelta.clear()
-                }
-                lastFlushMs = now
-            }
-
-            try {
-                orchestrator.runAutonomousTask(
+            collectAgentEventStream(
+                sessionId = sessionId,
+                flow = orchestrator.runAutonomousTask(
                     sessionId = sessionId,
                     goal = text,
                     maxSteps = currentSettings.maxAgentSteps,
                     temperature = currentSettings.temperature,
                     autoInjectMemory = currentSettings.autoInjectMemory,
-                    attachments = attachmentsToSend
-                ).collect { ev ->
-                    when (ev) {
-                        is AgentExecutionEvent.RunStarted -> Unit
-                        is AgentExecutionEvent.TelemetryUpdated -> _agentTelemetry.value = ev.telemetry
-                        is AgentExecutionEvent.ThinkingState -> _isModelThinking.value = ev.isThinking
-                        is AgentExecutionEvent.TokenDelta -> {
-                            pendingDelta.append(ev.text)
-                            flushStreamingDraft()
-                        }
-                        is AgentExecutionEvent.StepUpdated -> {
-                            flushStreamingDraft(force = true)
-                            _streamingDraft.value = ""
-                            _isModelThinking.value = false
-                            _liveAgentSteps.update { it + ev.step }
-                            refreshWorkspaceAndProjects()
-                        }
-                        is AgentExecutionEvent.Completed -> {
-                            flushStreamingDraft(force = true)
-                            _streamingDraft.value = ""
-                            _isModelThinking.value = false
-                            _agentTelemetry.value = ev.telemetry
-                            _lastProducedFiles.value = ev.producedFiles
-                        }
-                        is AgentExecutionEvent.Failed -> {
-                            flushStreamingDraft(force = true)
-                            _streamingDraft.value = ""
-                            _isModelThinking.value = false
-                            _agentTelemetry.value = ev.telemetry
-                            repository.appendMessage(sessionId, MessageRole.SYSTEM_NOTICE, ev.reason)
-                        }
+                    attachments = attachmentsToSend,
+                    selectedSkillId = explicitSkillId
+                )
+            )
+        }
+    }
+
+    fun resumeTaskRun(runId: String) {
+        if (_benchmarkState.value.isRunning) {
+            _snackMessages.tryEmit("المحادثة معطّلة مؤقتاً أثناء قياس أداء النموذج.")
+            return
+        }
+        if (_isBusy.value) {
+            _snackMessages.tryEmit("توجد مهمة قيد التنفيذ حالياً. أوقفها مؤقتاً أولاً.")
+            return
+        }
+        activeGenerationJob = viewModelScope.launch {
+            val saved = repository.getTaskRun(runId)
+            if (saved == null) {
+                _snackMessages.tryEmit("تعذر العثور على المهمة المحفوظة.")
+                return@launch
+            }
+            _activeSessionId.value = saved.sessionId
+            syncSessionPreferences(saved.sessionId)
+            _liveAgentSteps.value = emptyList()
+            _lastProducedFiles.value = emptyList()
+
+            val currentSettings = settings.value
+            collectAgentEventStream(
+                sessionId = saved.sessionId,
+                flow = orchestrator.resumeTask(
+                    runId = runId,
+                    temperature = currentSettings.temperature,
+                    autoInjectMemory = currentSettings.autoInjectMemory
+                )
+            )
+        }
+    }
+
+    private suspend fun collectAgentEventStream(
+        sessionId: String,
+        flow: kotlinx.coroutines.flow.Flow<AgentExecutionEvent>
+    ) {
+        _isBusy.value = true
+        _streamingDraft.value = ""
+        _isModelThinking.value = false
+
+        val pendingDelta = StringBuilder()
+        var lastFlushMs = 0L
+        fun flushStreamingDraft(force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            if (!force && pendingDelta.isEmpty()) return
+            if (!force && now - lastFlushMs < 50L) return
+            if (pendingDelta.isNotEmpty()) {
+                _streamingDraft.update { it + pendingDelta.toString() }
+                pendingDelta.clear()
+            }
+            lastFlushMs = now
+        }
+
+        try {
+            flow.collect { ev ->
+                when (ev) {
+                    is AgentExecutionEvent.RunStarted -> Unit
+                    is AgentExecutionEvent.TelemetryUpdated -> _agentTelemetry.value = ev.telemetry
+                    is AgentExecutionEvent.ThinkingState -> _isModelThinking.value = ev.isThinking
+                    is AgentExecutionEvent.TokenDelta -> {
+                        pendingDelta.append(ev.text)
+                        flushStreamingDraft()
+                    }
+                    is AgentExecutionEvent.StepUpdated -> {
+                        flushStreamingDraft(force = true)
+                        _streamingDraft.value = ""
+                        _isModelThinking.value = false
+                        _liveAgentSteps.update { it + ev.step }
+                        refreshWorkspaceAndProjects()
+                    }
+                    is AgentExecutionEvent.Paused -> {
+                        flushStreamingDraft(force = true)
+                        _streamingDraft.value = ""
+                        _isModelThinking.value = false
+                        _agentTelemetry.value = ev.telemetry
+                        _snackMessages.tryEmit(
+                            "تم إيقاف المهمة مؤقتاً عند الخطوة ${ev.currentStepIndex}/${ev.maxSteps} وحفظ الخطة."
+                        )
+                    }
+                    is AgentExecutionEvent.Completed -> {
+                        flushStreamingDraft(force = true)
+                        _streamingDraft.value = ""
+                        _isModelThinking.value = false
+                        _agentTelemetry.value = ev.telemetry
+                        _lastProducedFiles.value = ev.producedFiles
+                    }
+                    is AgentExecutionEvent.Failed -> {
+                        flushStreamingDraft(force = true)
+                        _streamingDraft.value = ""
+                        _isModelThinking.value = false
+                        _agentTelemetry.value = ev.telemetry
+                        repository.appendMessage(sessionId, MessageRole.SYSTEM_NOTICE, ev.reason)
                     }
                 }
-            } finally {
-                flushStreamingDraft(force = true)
-                _streamingDraft.value = ""
-                _isModelThinking.value = false
-                _isBusy.value = false
-                refreshWorkspaceAndProjects()
             }
+        } finally {
+            flushStreamingDraft(force = true)
+            _streamingDraft.value = ""
+            _isModelThinking.value = false
+            _isBusy.value = false
+            refreshWorkspaceAndProjects()
+        }
+    }
+
+    fun pauseActiveExecution() {
+        val pausedRunId = orchestrator.requestPauseActiveTask()
+        if (pausedRunId == null) {
+            stopActiveExecution()
+        } else {
+            _snackMessages.tryEmit("جاري حفظ التقدم وإيقاف المهمة مؤقتاً...")
         }
     }
 
     fun stopActiveExecution() {
         engineManager.abortActiveGeneration()
+        toolManager.shellTool.stopActiveCommand()
+        container.stopActiveWebOperations()
         activeGenerationJob?.cancel()
         _isBusy.value = false
         _isModelThinking.value = false
         _streamingDraft.value = ""
+    }
+
+    fun selectSkillForNextPrompt(skillId: String?) {
+        if (skillId == null) {
+            _selectedSkillId.value = null
+            return
+        }
+        val target = skills.value.firstOrNull { it.id == skillId || it.folderName == skillId }
+        if (target != null && !target.enabled) {
+            _snackMessages.tryEmit("المهارة '${target.displayName}' متوقفة حالياً. شغّلها من شاشة المهارات.")
+            return
+        }
+        _selectedSkillId.value = target?.id ?: skillId
+    }
+
+    fun toggleSkillEnabled(skillId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            skillRepository.setSkillEnabled(skillId, enabled)
+            if (!enabled && _selectedSkillId.value == skillId) {
+                _selectedSkillId.value = null
+            }
+        }
+    }
+
+    fun importSkillFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            skillRepository.importSkillFolderFromUri(treeUri)
+                .onSuccess { imported ->
+                    _snackMessages.tryEmit("تم استيراد المهارة بنجاح: ${imported.displayName}")
+                }
+                .onFailure { err ->
+                    _snackMessages.tryEmit(err.message ?: "تعذر استيراد مجلد المهارة.")
+                }
+        }
+    }
+
+    fun deleteCustomSkill(skillId: String) {
+        viewModelScope.launch {
+            skillRepository.deleteCustomSkill(skillId)
+                .onSuccess {
+                    if (_selectedSkillId.value == skillId) {
+                        _selectedSkillId.value = null
+                    }
+                    _snackMessages.tryEmit("تم حذف المهارة المستوردة.")
+                }
+                .onFailure { err ->
+                    _snackMessages.tryEmit(err.message ?: "تعذر حذف المهارة.")
+                }
+        }
     }
 
     fun resolvePendingPermission(decision: PermissionDecision) {
@@ -892,7 +1116,7 @@ class AgentEnvironmentViewModel(
 
     fun runShellCommand() {
         val cmd = _sandboxState.value.shellInput.trim()
-        if (cmd.isEmpty()) return
+        if (cmd.isEmpty() || toolManager.shellTool.isRunning.value) return
         viewModelScope.launch {
             _sandboxState.update {
                 it.copy(
@@ -904,13 +1128,20 @@ class AgentEnvironmentViewModel(
                 toolKind = ToolKind.SHELL_EXEC,
                 args = buildJsonObject { put("command", cmd) },
                 taskRunId = null,
-                bypassGatekeeperForDirectUserAction = !toolManager.shellTool.isMutatingCommand(cmd)
+                bypassGatekeeperForDirectUserAction = !toolManager.shellTool.isDeletionCommand(cmd)
             )
             val reply = if (result.success) result.output else "خطأ: ${result.errorMessage.orEmpty()}"
             _sandboxState.update {
                 it.copy(shellHistory = (it.shellHistory + reply).takeLast(60))
             }
             refreshWorkspaceAndProjects()
+        }
+    }
+
+    fun stopShellCommand() {
+        val stopped = toolManager.shellTool.stopActiveCommand()
+        if (stopped) {
+            _snackMessages.tryEmit("تم إرسال أمر الإيقاف إلى عملية الطرفية.")
         }
     }
 
@@ -995,6 +1226,432 @@ class AgentEnvironmentViewModel(
 
     fun updateDarkTheme(enabled: Boolean) {
         viewModelScope.launch { settingsStore.updateDarkTheme(enabled) }
+    }
+
+    fun updateInternetEnabled(enabled: Boolean) {
+        container.setInternetEnabledImmediate(enabled)
+        viewModelScope.launch {
+            settingsStore.updateInternetEnabled(enabled)
+            _snackMessages.tryEmit(
+                if (enabled) "تم تفعيل إنترنت الوكيل (الاستدلال يبقى محلياً 100%)."
+                else "تم إطفاء إنترنت الوكيل وإيقاف أي اتصال جارٍ."
+            )
+        }
+    }
+
+    // --- Benchmark Screen Controls ---
+    fun refreshThermalStatus() {
+        _benchmarkState.update { it.copy(thermalSnapshot = thermalMonitor.currentSnapshot()) }
+    }
+
+    fun selectBenchmarkModel(modelId: String) {
+        if (_benchmarkState.value.isRunning) return
+        _benchmarkState.update { it.copy(selectedModelId = modelId, errorMessage = null) }
+    }
+
+    fun selectBenchmarkAccelerator(accelerator: BenchmarkAccelerator) {
+        if (_benchmarkState.value.isRunning) return
+        _benchmarkState.update { it.copy(accelerator = accelerator, errorMessage = null) }
+    }
+
+    fun updateBenchmarkPrefill(tokens: Int) {
+        if (_benchmarkState.value.isRunning) return
+        val clamped = tokens.coerceIn(BenchmarkUiState.MIN_PREFILL, BenchmarkUiState.MAX_PREFILL)
+        _benchmarkState.update {
+            it.copy(prefillTokens = clamped, prefillInput = clamped.toString(), errorMessage = null)
+        }
+    }
+
+    fun updateBenchmarkPrefillInput(raw: String) {
+        if (_benchmarkState.value.isRunning) return
+        val digits = raw.filter { it.isDigit() }.take(4)
+        val parsed = digits.toIntOrNull()
+        _benchmarkState.update { st ->
+            st.copy(
+                prefillInput = digits,
+                prefillTokens = parsed?.coerceIn(BenchmarkUiState.MIN_PREFILL, BenchmarkUiState.MAX_PREFILL)
+                    ?: st.prefillTokens,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun normalizeBenchmarkPrefillInput() {
+        val st = _benchmarkState.value
+        val clamped = (st.prefillInput.toIntOrNull() ?: st.prefillTokens)
+            .coerceIn(BenchmarkUiState.MIN_PREFILL, BenchmarkUiState.MAX_PREFILL)
+        _benchmarkState.update {
+            it.copy(prefillTokens = clamped, prefillInput = clamped.toString())
+        }
+    }
+
+    fun updateBenchmarkDecode(tokens: Int) {
+        if (_benchmarkState.value.isRunning) return
+        val clamped = tokens.coerceIn(BenchmarkUiState.MIN_DECODE, BenchmarkUiState.MAX_DECODE)
+        _benchmarkState.update {
+            it.copy(decodeTokens = clamped, decodeInput = clamped.toString(), errorMessage = null)
+        }
+    }
+
+    fun updateBenchmarkDecodeInput(raw: String) {
+        if (_benchmarkState.value.isRunning) return
+        val digits = raw.filter { it.isDigit() }.take(4)
+        val parsed = digits.toIntOrNull()
+        _benchmarkState.update { st ->
+            st.copy(
+                decodeInput = digits,
+                decodeTokens = parsed?.coerceIn(BenchmarkUiState.MIN_DECODE, BenchmarkUiState.MAX_DECODE)
+                    ?: st.decodeTokens,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun normalizeBenchmarkDecodeInput() {
+        val st = _benchmarkState.value
+        val clamped = (st.decodeInput.toIntOrNull() ?: st.decodeTokens)
+            .coerceIn(BenchmarkUiState.MIN_DECODE, BenchmarkUiState.MAX_DECODE)
+        _benchmarkState.update {
+            it.copy(decodeTokens = clamped, decodeInput = clamped.toString())
+        }
+    }
+
+    fun updateBenchmarkRunCount(runs: Int) {
+        if (_benchmarkState.value.isRunning) return
+        val clamped = runs.coerceIn(BenchmarkUiState.MIN_RUNS, BenchmarkUiState.MAX_RUNS)
+        _benchmarkState.update {
+            it.copy(runCount = clamped, runCountInput = clamped.toString(), errorMessage = null)
+        }
+    }
+
+    fun updateBenchmarkRunCountInput(raw: String) {
+        if (_benchmarkState.value.isRunning) return
+        val digits = raw.filter { it.isDigit() }.take(2)
+        val parsed = digits.toIntOrNull()
+        _benchmarkState.update { st ->
+            st.copy(
+                runCountInput = digits,
+                runCount = parsed?.coerceIn(BenchmarkUiState.MIN_RUNS, BenchmarkUiState.MAX_RUNS)
+                    ?: st.runCount,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun normalizeBenchmarkRunCountInput() {
+        val st = _benchmarkState.value
+        val clamped = (st.runCountInput.toIntOrNull() ?: st.runCount)
+            .coerceIn(BenchmarkUiState.MIN_RUNS, BenchmarkUiState.MAX_RUNS)
+        _benchmarkState.update {
+            it.copy(runCount = clamped, runCountInput = clamped.toString())
+        }
+    }
+
+    fun effectiveBenchmarkContextTokens(model: ModelEntity?): Int {
+        val configured = settings.value.contextTokens.coerceIn(512, GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
+        val modelCap = model?.contextLength?.takeIf { it > 0 }?.coerceAtMost(GgufInspector.MAX_RUNTIME_CONTEXT_TOKENS)
+        return if (modelCap != null) minOf(configured, modelCap) else configured
+    }
+
+    fun startBenchmark() {
+        if (_benchmarkState.value.isRunning) return
+        if (_isBusy.value) {
+            _snackMessages.tryEmit("أوقف مهمة الوكيل الجارية قبل بدء قياس الأداء.")
+            return
+        }
+
+        normalizeBenchmarkPrefillInput()
+        normalizeBenchmarkDecodeInput()
+        normalizeBenchmarkRunCountInput()
+
+        val st = _benchmarkState.value
+        val model = models.value.firstOrNull { it.id == st.selectedModelId }
+        if (model == null) {
+            _benchmarkState.update { it.copy(errorMessage = "يرجى اختيار نموذج GGUF مستورد أولاً.") }
+            return
+        }
+
+        val thermalNow = thermalMonitor.currentSnapshot()
+        if (thermalNow.isSevereOrHigher) {
+            _benchmarkState.update {
+                it.copy(
+                    thermalSnapshot = thermalNow,
+                    stoppedByThermal = true,
+                    errorMessage = "تم منع التشغيل: حرارة الجهاز وصلت إلى مستوى حرج (${thermalNow.arabicLabel})."
+                )
+            }
+            return
+        }
+
+        val effectiveCtx = effectiveBenchmarkContextTokens(model)
+        if (st.prefillTokens + st.decodeTokens > effectiveCtx) {
+            _benchmarkState.update {
+                it.copy(
+                    errorMessage = "مجموع Prefill (${st.prefillTokens}) + Decode (${st.decodeTokens}) يتجاوز حجم السياق ($effectiveCtx)."
+                )
+            }
+            return
+        }
+
+        val currentSettings = settings.value
+        benchmarkCancelSignal.set(false)
+
+        activeBenchmarkJob = viewModelScope.launch {
+            _benchmarkState.update {
+                it.copy(
+                    isRunning = true,
+                    statusMessage = "جاري تهيئة القياس...",
+                    currentRunIndex = 0,
+                    currentDecodedTokens = 0,
+                    progressFraction = 0.02f,
+                    modelLoadTimeMs = null,
+                    livePeakRamMb = 0L,
+                    liveCompletedRuns = emptyList(),
+                    errorMessage = null,
+                    stoppedByThermal = false,
+                    thermalSnapshot = thermalNow
+                )
+            }
+
+            try {
+                engineManager.runModelBenchmark(
+                    model = model,
+                    accelerator = st.accelerator,
+                    contextTokens = effectiveCtx,
+                    prefillTokens = st.prefillTokens,
+                    decodeTokens = st.decodeTokens,
+                    runCount = st.runCount,
+                    flashAttention = currentSettings.flashAttentionEnabled,
+                    kvCacheQ8 = currentSettings.kvCacheQuantizedQ8,
+                    cancelSignal = benchmarkCancelSignal
+                ).collect { ev ->
+                    when (ev) {
+                        is BenchmarkExecutionEvent.LoadingModel -> {
+                            _benchmarkState.update {
+                                it.copy(statusMessage = ev.status, progressFraction = 0.04f)
+                            }
+                        }
+                        is BenchmarkExecutionEvent.ModelLoaded -> {
+                            _benchmarkState.update {
+                                it.copy(
+                                    modelLoadTimeMs = ev.loadTimeMs,
+                                    statusMessage = "تم تحميل النموذج خلال ${ev.loadTimeMs} ms — بدء القياس...",
+                                    progressFraction = 0.08f
+                                )
+                            }
+                        }
+                        is BenchmarkExecutionEvent.RunStarted -> {
+                            val base = ((ev.runIndex - 1).toFloat() / ev.totalRuns.toFloat()).coerceIn(0f, 1f)
+                            _benchmarkState.update {
+                                it.copy(
+                                    currentRunIndex = ev.runIndex,
+                                    currentDecodedTokens = 0,
+                                    statusMessage = "التشغيل ${ev.runIndex} من ${ev.totalRuns}: مسح KV Cache ومعالجة Prefill...",
+                                    progressFraction = (0.08f + base * 0.90f).coerceIn(0.08f, 0.98f),
+                                    thermalSnapshot = thermalMonitor.currentSnapshot()
+                                )
+                            }
+                        }
+                        is BenchmarkExecutionEvent.RunProgress -> {
+                            val runFraction = if (ev.totalDecodeTokens > 0) {
+                                ev.decodedTokens.toFloat() / ev.totalDecodeTokens.toFloat()
+                            } else 0f
+                            val overall = 0.08f + (((ev.runIndex - 1) + runFraction) / ev.totalRuns.toFloat()) * 0.92f
+                            _benchmarkState.update {
+                                it.copy(
+                                    currentRunIndex = ev.runIndex,
+                                    currentDecodedTokens = ev.decodedTokens,
+                                    livePeakRamMb = maxOf(it.livePeakRamMb, ev.peakRssMb),
+                                    statusMessage = "التشغيل ${ev.runIndex}/${ev.totalRuns}: توليد ${ev.decodedTokens}/${ev.totalDecodeTokens} رمز",
+                                    progressFraction = overall.coerceIn(0.08f, 0.99f),
+                                    thermalSnapshot = thermalMonitor.currentSnapshot()
+                                )
+                            }
+                        }
+                        is BenchmarkExecutionEvent.RunCompleted -> {
+                            val overall = 0.08f + (ev.run.runIndex.toFloat() / ev.totalRuns.toFloat()) * 0.92f
+                            _benchmarkState.update {
+                                it.copy(
+                                    liveCompletedRuns = it.liveCompletedRuns + ev.run,
+                                    livePeakRamMb = maxOf(it.livePeakRamMb, ev.run.peakRamMb),
+                                    progressFraction = overall.coerceIn(0.1f, 0.99f)
+                                )
+                            }
+                        }
+                        is BenchmarkExecutionEvent.Completed -> {
+                            _benchmarkState.update {
+                                it.copy(
+                                    isRunning = false,
+                                    progressFraction = 1f,
+                                    statusMessage = "اكتمل قياس الأداء وحُفظت النتائج.",
+                                    activeViewingResult = ev.entity,
+                                    showResultsDialog = true,
+                                    thermalSnapshot = thermalMonitor.currentSnapshot()
+                                )
+                            }
+                            _snackMessages.tryEmit("اكتمل قياس الأداء بنجاح وتم حفظ النتائج.")
+                        }
+                        is BenchmarkExecutionEvent.Cancelled -> {
+                            _benchmarkState.update {
+                                it.copy(
+                                    isRunning = false,
+                                    progressFraction = 0f,
+                                    statusMessage = "",
+                                    errorMessage = ev.reason,
+                                    stoppedByThermal = ev.thermalSevere,
+                                    thermalSnapshot = thermalMonitor.currentSnapshot()
+                                )
+                            }
+                            _snackMessages.tryEmit(ev.reason)
+                        }
+                        is BenchmarkExecutionEvent.Failed -> {
+                            _benchmarkState.update {
+                                it.copy(
+                                    isRunning = false,
+                                    progressFraction = 0f,
+                                    statusMessage = "",
+                                    errorMessage = ev.reason,
+                                    thermalSnapshot = thermalMonitor.currentSnapshot()
+                                )
+                            }
+                            _snackMessages.tryEmit(ev.reason)
+                        }
+                    }
+                }
+            } finally {
+                _benchmarkState.update { it.copy(isRunning = false) }
+            }
+        }
+    }
+
+    fun cancelBenchmark() {
+        benchmarkCancelSignal.set(true)
+        engineManager.abortActiveGeneration()
+        activeBenchmarkJob?.cancel()
+        _benchmarkState.update {
+            it.copy(
+                isRunning = false,
+                progressFraction = 0f,
+                statusMessage = "تم إلغاء القياس."
+            )
+        }
+    }
+
+    fun openBenchmarkResults(result: BenchmarkResultEntity? = null) {
+        val target = result ?: _benchmarkState.value.activeViewingResult ?: benchmarkResults.value.firstOrNull()
+        if (target == null) return
+        _benchmarkState.update {
+            it.copy(activeViewingResult = target, showResultsDialog = true)
+        }
+    }
+
+    fun closeBenchmarkResults() {
+        _benchmarkState.update { it.copy(showResultsDialog = false) }
+    }
+
+    fun deleteBenchmarkResult(id: String) {
+        viewModelScope.launch {
+            repository.deleteBenchmarkResult(id)
+            _snackMessages.tryEmit("تم حذف سجل القياس.")
+        }
+    }
+
+    fun startAgentEval() {
+        if (_agentEvalState.value.isRunning) return
+        if (_isBusy.value || _benchmarkState.value.isRunning) {
+            _snackMessages.tryEmit("انتظر انتهاء المهمة أو القياس الحالي قبل بدء اختبار الوكيل.")
+            return
+        }
+        val activeModel = engineManager.activeModelEntity()
+        if (activeModel == null) {
+            _snackMessages.tryEmit("حمّل نموذج GGUF أولاً لتشغيل اختبار الوكيل.")
+            return
+        }
+
+        val initialResults = AgentEvalSuite.initialPendingResults()
+        _agentEvalState.value = AgentEvalUiState(
+            isRunning = true,
+            currentTaskIndex = 0,
+            modelName = activeModel.displayName,
+            results = initialResults,
+            errorMessage = null,
+            completedAtMs = null
+        )
+
+        activeAgentEvalJob?.cancel()
+        activeAgentEvalJob = viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val evalTemp = settings.value.temperature.coerceAtMost(0.15f)
+                agentEvalRunner.runSuite(temperature = evalTemp).collect { update ->
+                    _agentEvalState.update { current ->
+                        val updatedList = current.results.map { existing ->
+                            if (existing.taskIndex == update.taskIndex) update else existing
+                        }
+                        current.copy(
+                            currentTaskIndex = update.taskIndex,
+                            results = updatedList
+                        )
+                    }
+                }
+                _agentEvalState.update { current ->
+                    current.copy(
+                        isRunning = false,
+                        completedAtMs = System.currentTimeMillis()
+                    )
+                }
+                _snackMessages.tryEmit("اكتمل اختبار الوكيل (10 مهام).")
+            } catch (_: CancellationException) {
+                _agentEvalState.update { current ->
+                    val updatedList = current.results.map { item ->
+                        if (item.status == AgentEvalTaskStatus.RUNNING) {
+                            item.copy(
+                                status = AgentEvalTaskStatus.CANCELLED,
+                                verificationDetail = "تم إيقاف الاختبار بواسطة المستخدم."
+                            )
+                        } else item
+                    }
+                    current.copy(
+                        isRunning = false,
+                        results = updatedList,
+                        completedAtMs = System.currentTimeMillis()
+                    )
+                }
+                _snackMessages.tryEmit("تم إيقاف اختبار الوكيل.")
+            } catch (e: Exception) {
+                val msg = e.message ?: "حدث خطأ غير متوقع أثناء تشغيل اختبار الوكيل."
+                _agentEvalState.update { current ->
+                    current.copy(
+                        isRunning = false,
+                        errorMessage = msg,
+                        completedAtMs = System.currentTimeMillis()
+                    )
+                }
+                _snackMessages.tryEmit(msg)
+            } finally {
+                _isBusy.value = false
+                refreshWorkspaceAndProjects()
+            }
+        }
+    }
+
+    fun stopAgentEval() {
+        engineManager.abortActiveGeneration()
+        activeAgentEvalJob?.cancel()
+        _agentEvalState.update { current ->
+            val updatedList = current.results.map { item ->
+                if (item.status == AgentEvalTaskStatus.RUNNING) {
+                    item.copy(
+                        status = AgentEvalTaskStatus.CANCELLED,
+                        verificationDetail = "تم إيقاف الاختبار بواسطة المستخدم."
+                    )
+                } else item
+            }
+            current.copy(
+                isRunning = false,
+                results = updatedList
+            )
+        }
     }
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {

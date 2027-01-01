@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -23,59 +22,77 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.core.model.AgentLiveTelemetry
 import com.example.core.model.AgentStep
 import com.example.core.model.PlanStepStatus
+import com.example.ui.theme.JetBrainsMonoFontFamily
 
 @Composable
 fun AgentActivityTriggerBar(
     telemetry: AgentLiveTelemetry,
     isBusy: Boolean,
     onOpenActivityPanel: () -> Unit,
+    onPause: (() -> Unit)? = null,
+    onResume: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val progressPct = (telemetry.progressFraction * 100f).toInt().coerceIn(0, 100)
+    val hasBudget = telemetry.maxSteps > 0
+    val stepProgressText = if (hasBudget) {
+        "خطوة ${telemetry.currentStepIndex}/${telemetry.maxSteps} • $progressPct%"
+    } else if (telemetry.totalStepsCount > 0) {
+        "${telemetry.completedStepsCount}/${telemetry.totalStepsCount} • $progressPct%"
+    } else {
+        null
+    }
 
     Surface(
         onClick = onOpenActivityPanel,
         modifier = modifier
             .fillMaxWidth()
             .testTag("agent_execution_tracker"),
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (telemetry.lastError != null) {
-                MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
-            } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.85f)
-            }
-        )
+        color = if (telemetry.lastError != null && !telemetry.isPaused) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        shape = RoundedCornerShape(18.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
@@ -86,32 +103,39 @@ fun AgentActivityTriggerBar(
                 Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     if (isBusy) {
-                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else if (telemetry.isPaused) {
+                        Icon(
+                            imageVector = Icons.Default.Pause,
+                            contentDescription = "متوقف مؤقتاً",
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(18.dp)
+                        )
                     } else if (telemetry.verifiedCompleted) {
                         Icon(
                             imageVector = Icons.Default.CheckCircle,
                             contentDescription = "مكتمل ومتحقق",
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(17.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     } else {
                         Icon(
                             imageVector = Icons.Default.Build,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(17.dp)
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
 
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isBusy) {
-                                telemetry.activeToolName?.let { "ينفّذ: $it" } ?: telemetry.currentStage.arabicLabel
-                            } else {
-                                "نشاط الوكيل • ${telemetry.currentStage.arabicLabel}"
+                            text = when {
+                                isBusy -> telemetry.activeToolName?.let { "ينفّذ: $it" } ?: telemetry.currentStage.arabicLabel
+                                telemetry.isPaused -> "مهمة متوقفة مؤقتاً"
+                                else -> "نشاط الوكيل • ${telemetry.currentStage.arabicLabel}"
                             },
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
@@ -137,14 +161,42 @@ fun AgentActivityTriggerBar(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (telemetry.totalStepsCount > 0) {
+                    if (stepProgressText != null) {
                         StatusPill(
-                            text = "${telemetry.completedStepsCount}/${telemetry.totalStepsCount} • $progressPct%",
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            text = stepProgressText,
+                            containerColor = MaterialTheme.colorScheme.background,
                             contentColor = MaterialTheme.colorScheme.primary
                         )
+                    }
+                    if (isBusy && onPause != null) {
+                        IconButton(
+                            onClick = onPause,
+                            modifier = Modifier.testTag("pause_agent_task_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Pause,
+                                contentDescription = "إيقاف المهمة مؤقتاً",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    } else if (!isBusy && telemetry.isPaused && onResume != null) {
+                        FilledTonalButton(
+                            onClick = onResume,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("resume_agent_task_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("استئناف", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                     Icon(
                         imageVector = Icons.Default.ChevronLeft,
@@ -155,12 +207,12 @@ fun AgentActivityTriggerBar(
                 }
             }
 
-            if (telemetry.totalStepsCount > 0) {
+            if (telemetry.totalStepsCount > 0 || telemetry.maxSteps > 0) {
                 LinearProgressIndicator(
                     progress = { telemetry.progressFraction },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(4.dp)
+                        .height(3.dp)
                 )
             }
         }
@@ -183,13 +235,13 @@ fun AgentActivityBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface
+        containerColor = MaterialTheme.colorScheme.background
     ) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -221,17 +273,17 @@ fun AgentActivityBottomSheet(
                             progress = { telemetry.progressFraction },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(6.dp)
+                                .height(4.dp)
                         )
                     }
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         if (telemetry.totalStepsCount > 0) {
                             StatusPill(
                                 text = "الخطوات المنجزة: ${telemetry.completedStepsCount}/${telemetry.totalStepsCount}",
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                containerColor = MaterialTheme.colorScheme.surface,
                                 contentColor = MaterialTheme.colorScheme.onSurface
                             )
                         }
@@ -249,13 +301,13 @@ fun AgentActivityBottomSheet(
             if (telemetry.planSteps.isNotEmpty()) {
                 item {
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(16.dp)
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(18.dp)
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(12.dp),
+                                .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
@@ -332,7 +384,7 @@ fun AgentActivityBottomSheet(
                 item {
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(14.dp)
                     ) {
                         Row(
                             modifier = Modifier
@@ -354,7 +406,7 @@ fun AgentActivityBottomSheet(
 
             if (steps.isNotEmpty()) {
                 item {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
                     Spacer(Modifier.height(6.dp))
                     Text(
                         text = "الأدوات والنتائج المنفّذة (${steps.size})",
@@ -364,18 +416,17 @@ fun AgentActivityBottomSheet(
                 }
                 items(steps, key = { "${it.stepIndex}_${it.phaseLabel}" }) { step ->
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(
-                            0.5.dp,
-                            if (step.isError) MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
-                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                        )
+                        color = if (step.isError) {
+                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.3f)
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        },
+                        shape = RoundedCornerShape(16.dp)
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(12.dp),
+                                .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
@@ -420,17 +471,16 @@ fun ProducedFilesCard(
             .fillMaxWidth()
             .testTag("produced_files_card"),
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.8f))
+        shape = RoundedCornerShape(18.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "الملفات والمشاريع الناتجة (${files.size})",
+                text = "الملفات الناتجة (${files.size})",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary
@@ -448,16 +498,15 @@ fun ProducedFilesCard(
                     }
                     Surface(
                         onClick = { onOpenFile(relPath) },
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                        color = MaterialTheme.colorScheme.background,
+                        shape = RoundedCornerShape(12.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.secondary)
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
                             Text(
                                 text = relPath,
                                 style = MaterialTheme.typography.labelMedium,
@@ -483,16 +532,30 @@ fun FormattedAssistantMessage(
     modifier: Modifier = Modifier
 ) {
     val segments = remember(content) { parseMarkdownCodeSegments(content) }
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val onBackgroundColor = MaterialTheme.colorScheme.onBackground
+    val inlineCodeBg = MaterialTheme.colorScheme.surface
+    val secondaryColor = MaterialTheme.colorScheme.primary
+
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         segments.forEach { seg ->
             when (seg) {
                 is MessageSegment.Prose -> {
                     if (seg.text.isNotBlank()) {
+                        val styledProse = remember(seg.text, primaryColor, onBackgroundColor, inlineCodeBg, secondaryColor) {
+                            formatArabicMarkdownProse(
+                                raw = seg.text,
+                                headingColor = primaryColor,
+                                bodyColor = onBackgroundColor,
+                                inlineCodeBg = inlineCodeBg,
+                                inlineCodeFg = secondaryColor
+                            )
+                        }
                         Text(
-                            text = seg.text,
+                            text = styledProse,
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onBackground
                         )
@@ -506,6 +569,87 @@ fun FormattedAssistantMessage(
                 }
             }
         }
+    }
+}
+
+private fun formatArabicMarkdownProse(
+    raw: String,
+    headingColor: Color,
+    bodyColor: Color,
+    inlineCodeBg: Color,
+    inlineCodeFg: Color
+): AnnotatedString = buildAnnotatedString {
+    val lines = raw.lines()
+    lines.forEachIndexed { lineIdx, rawLine ->
+        val trimmed = rawLine.trimStart()
+        when {
+            trimmed.startsWith("### ") -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = 16.sp, color = headingColor)) {
+                    appendInlineMarkdown(trimmed.removePrefix("### "), inlineCodeBg, inlineCodeFg)
+                }
+            }
+            trimmed.startsWith("## ") -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = 17.sp, color = headingColor)) {
+                    appendInlineMarkdown(trimmed.removePrefix("## "), inlineCodeBg, inlineCodeFg)
+                }
+            }
+            trimmed.startsWith("# ") -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = 18.sp, color = headingColor)) {
+                    appendInlineMarkdown(trimmed.removePrefix("# "), inlineCodeBg, inlineCodeFg)
+                }
+            }
+            trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = headingColor)) {
+                    append("• ")
+                }
+                withStyle(SpanStyle(color = bodyColor)) {
+                    appendInlineMarkdown(trimmed.drop(2), inlineCodeBg, inlineCodeFg)
+                }
+            }
+            else -> {
+                withStyle(SpanStyle(color = bodyColor)) {
+                    appendInlineMarkdown(rawLine, inlineCodeBg, inlineCodeFg)
+                }
+            }
+        }
+        if (lineIdx < lines.lastIndex) append("\n")
+    }
+}
+
+private fun AnnotatedString.Builder.appendInlineMarkdown(
+    text: String,
+    inlineCodeBg: Color,
+    inlineCodeFg: Color
+) {
+    val tokenRegex = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`)")
+    var cursor = 0
+    for (match in tokenRegex.findAll(text)) {
+        if (match.range.first > cursor) {
+            append(text.substring(cursor, match.range.first))
+        }
+        val token = match.value
+        if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                append(token.substring(2, token.length - 2))
+            }
+        } else if (token.startsWith("`") && token.endsWith("`") && token.length > 2) {
+            withStyle(
+                SpanStyle(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    background = inlineCodeBg,
+                    color = inlineCodeFg,
+                    fontSize = 13.sp
+                )
+            ) {
+                append(" ${token.substring(1, token.length - 1)} ")
+            }
+        } else {
+            append(token)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < text.length) {
+        append(text.substring(cursor))
     }
 }
 

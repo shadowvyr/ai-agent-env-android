@@ -38,11 +38,18 @@ data class EngineSettings(
     // 999 still means "all layers" for users who explicitly want it.
     val gpuOffloadLayers: Int = 18,
     val temperature: Float = 0.4f,
-    val maxAgentSteps: Int = 6,
+    val maxAgentSteps: Int = DEFAULT_MAX_AGENT_STEPS,
     val autoInjectMemory: Boolean = true,
     val darkThemeEnabled: Boolean = true,
+    val internetEnabled: Boolean = true,
     val lastActiveModelId: String? = null
-)
+) {
+    companion object {
+        const val MIN_AGENT_STEPS = 1
+        const val MAX_AGENT_STEPS = 20
+        const val DEFAULT_MAX_AGENT_STEPS = 20
+    }
+}
 
 class SettingsPreferencesStore(private val context: Context) {
     private object Keys {
@@ -56,10 +63,12 @@ class SettingsPreferencesStore(private val context: Context) {
         val MAX_AGENT_STEPS = intPreferencesKey("max_agent_steps")
         val AUTO_INJECT_MEMORY = booleanPreferencesKey("auto_inject_memory")
         val DARK_THEME_ENABLED = booleanPreferencesKey("dark_theme_enabled")
+        val INTERNET_ENABLED = booleanPreferencesKey("internet_enabled")
         val LAST_ACTIVE_MODEL_ID = stringPreferencesKey("last_active_model_id")
         // One-time migration marker: set after applying the safe POCO X7 Pro
         // defaults (4 threads, partial GPU offload) to existing installs.
         val SAFE_DEFAULTS_V2_APPLIED = booleanPreferencesKey("safe_defaults_v2_applied")
+        val AGENT_STEPS_V3_APPLIED = booleanPreferencesKey("agent_steps_v3_applied")
     }
 
     private val maxSupportedCores: Int
@@ -67,25 +76,29 @@ class SettingsPreferencesStore(private val context: Context) {
 
     /**
      * One-time migration for installs that still carry the old aggressive
-     * defaults (all cores = 8 threads, GPU offload = all layers), which made
-     * the device heat up and throttle system-wide with a 4B Q4 model.
-     * Applies the safe profile exactly once, then never touches user choices
-     * again — anything the user changes afterwards in Settings is preserved.
-     * Only thread count and GPU layers are adjusted; theme, temperature,
-     * memory and model selection are left untouched.
+     * defaults (all cores = 8 threads, GPU offload = all layers) and old
+     * 3-step cap. Preserves any user adjustments made afterwards.
      */
     suspend fun applySafeDefaultsOnceIfNeeded() {
         context.agentSettingsDataStore.edit { prefs ->
-            if (prefs[Keys.SAFE_DEFAULTS_V2_APPLIED] == true) return@edit
-            val currentThreads = prefs[Keys.THREAD_COUNT]
-            if (currentThreads == null || currentThreads > 4) {
-                prefs[Keys.THREAD_COUNT] = recommendedCpuThreads()
+            if (prefs[Keys.SAFE_DEFAULTS_V2_APPLIED] != true) {
+                val currentThreads = prefs[Keys.THREAD_COUNT]
+                if (currentThreads == null || currentThreads > 4) {
+                    prefs[Keys.THREAD_COUNT] = recommendedCpuThreads()
+                }
+                val currentGpuLayers = prefs[Keys.GPU_OFFLOAD_LAYERS]
+                if (currentGpuLayers == null || currentGpuLayers > 18) {
+                    prefs[Keys.GPU_OFFLOAD_LAYERS] = 18
+                }
+                prefs[Keys.SAFE_DEFAULTS_V2_APPLIED] = true
             }
-            val currentGpuLayers = prefs[Keys.GPU_OFFLOAD_LAYERS]
-            if (currentGpuLayers == null || currentGpuLayers > 18) {
-                prefs[Keys.GPU_OFFLOAD_LAYERS] = 18
+            if (prefs[Keys.AGENT_STEPS_V3_APPLIED] != true) {
+                val currentMaxSteps = prefs[Keys.MAX_AGENT_STEPS]
+                if (currentMaxSteps == null || currentMaxSteps == 3) {
+                    prefs[Keys.MAX_AGENT_STEPS] = EngineSettings.DEFAULT_MAX_AGENT_STEPS
+                }
+                prefs[Keys.AGENT_STEPS_V3_APPLIED] = true
             }
-            prefs[Keys.SAFE_DEFAULTS_V2_APPLIED] = true
         }
     }
 
@@ -98,9 +111,11 @@ class SettingsPreferencesStore(private val context: Context) {
             gpuAccelerationEnabled = prefs[Keys.GPU_ACCELERATION_ENABLED] ?: true,
             gpuOffloadLayers = (prefs[Keys.GPU_OFFLOAD_LAYERS] ?: 18).coerceIn(0, 999),
             temperature = prefs[Keys.TEMPERATURE] ?: 0.4f,
-            maxAgentSteps = prefs[Keys.MAX_AGENT_STEPS] ?: 6,
+            maxAgentSteps = (prefs[Keys.MAX_AGENT_STEPS] ?: EngineSettings.DEFAULT_MAX_AGENT_STEPS)
+                .coerceIn(EngineSettings.MIN_AGENT_STEPS, EngineSettings.MAX_AGENT_STEPS),
             autoInjectMemory = prefs[Keys.AUTO_INJECT_MEMORY] ?: true,
             darkThemeEnabled = prefs[Keys.DARK_THEME_ENABLED] ?: true,
+            internetEnabled = prefs[Keys.INTERNET_ENABLED] ?: true,
             lastActiveModelId = prefs[Keys.LAST_ACTIVE_MODEL_ID]
         )
     }
@@ -134,7 +149,9 @@ class SettingsPreferencesStore(private val context: Context) {
     }
 
     suspend fun updateMaxAgentSteps(value: Int) {
-        context.agentSettingsDataStore.edit { it[Keys.MAX_AGENT_STEPS] = value.coerceIn(2, 12) }
+        context.agentSettingsDataStore.edit {
+            it[Keys.MAX_AGENT_STEPS] = value.coerceIn(EngineSettings.MIN_AGENT_STEPS, EngineSettings.MAX_AGENT_STEPS)
+        }
     }
 
     suspend fun updateAutoInjectMemory(enabled: Boolean) {
@@ -143,6 +160,10 @@ class SettingsPreferencesStore(private val context: Context) {
 
     suspend fun updateDarkTheme(enabled: Boolean) {
         context.agentSettingsDataStore.edit { it[Keys.DARK_THEME_ENABLED] = enabled }
+    }
+
+    suspend fun updateInternetEnabled(enabled: Boolean) {
+        context.agentSettingsDataStore.edit { it[Keys.INTERNET_ENABLED] = enabled }
     }
 
     suspend fun updateLastActiveModelId(modelId: String?) {

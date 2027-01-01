@@ -51,9 +51,10 @@ class AgentDatabaseConverters {
         AgentMemoryEntity::class,
         AgentTaskRunEntity::class,
         ToolAuditLogEntity::class,
-        ToolPermissionPolicyEntity::class
+        ToolPermissionPolicyEntity::class,
+        BenchmarkResultEntity::class
     ],
-    version = 3,
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(AgentDatabaseConverters::class)
@@ -63,6 +64,7 @@ abstract class AgentDatabase : RoomDatabase() {
     abstract fun memoryDao(): MemoryDao
     abstract fun auditDao(): AuditDao
     abstract fun policyDao(): PolicyDao
+    abstract fun benchmarkDao(): BenchmarkDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -83,13 +85,59 @@ abstract class AgentDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `benchmark_results` (
+                        `id` TEXT NOT NULL,
+                        `modelId` TEXT NOT NULL,
+                        `modelName` TEXT NOT NULL,
+                        `accelerator` TEXT NOT NULL,
+                        `contextTokens` INTEGER NOT NULL,
+                        `prefillTokens` INTEGER NOT NULL,
+                        `decodeTokens` INTEGER NOT NULL,
+                        `runCount` INTEGER NOT NULL,
+                        `modelLoadTimeMs` INTEGER NOT NULL,
+                        `avgPrefillTps` REAL NOT NULL,
+                        `minPrefillTps` REAL NOT NULL,
+                        `maxPrefillTps` REAL NOT NULL,
+                        `avgDecodeTps` REAL NOT NULL,
+                        `minDecodeTps` REAL NOT NULL,
+                        `maxDecodeTps` REAL NOT NULL,
+                        `avgTtftMs` REAL NOT NULL,
+                        `minTtftMs` REAL NOT NULL,
+                        `maxTtftMs` REAL NOT NULL,
+                        `avgPeakRamMb` REAL NOT NULL,
+                        `minPeakRamMb` INTEGER NOT NULL,
+                        `maxPeakRamMb` INTEGER NOT NULL,
+                        `runsJson` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN currentStepIndex INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN maxSteps INTEGER NOT NULL DEFAULT 20")
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN rollingSummary TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN seenSignaturesJson TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN producedFilesJson TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE agent_task_runs ADD COLUMN activeProject TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun build(context: Context): AgentDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 AgentDatabase::class.java,
                 "ai_agent_environment.db"
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
         }

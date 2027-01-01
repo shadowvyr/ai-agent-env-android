@@ -86,21 +86,51 @@ set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
 
-find_program(AIAGENT_HOST_C_COMPILER NAMES gcc clang cc)
-find_program(AIAGENT_HOST_CXX_COMPILER NAMES g++ clang++ c++)
+unset(AIAGENT_HOST_C_COMPILER CACHE)
+unset(AIAGENT_HOST_CXX_COMPILER CACHE)
+unset(AIAGENT_HOST_NINJA CACHE)
+find_program(AIAGENT_HOST_C_COMPILER NAMES gcc clang cc NO_CMAKE_FIND_ROOT_PATH)
+find_program(AIAGENT_HOST_CXX_COMPILER NAMES g++ clang++ c++ NO_CMAKE_FIND_ROOT_PATH)
+if(AIAGENT_HOST_C_COMPILER MATCHES "(/ndk/|/android/sdk/|toolchains/llvm)")
+    set(AIAGENT_HOST_C_COMPILER "")
+endif()
+if(AIAGENT_HOST_CXX_COMPILER MATCHES "(/ndk/|/android/sdk/|toolchains/llvm)")
+    set(AIAGENT_HOST_CXX_COMPILER "")
+endif()
+
+find_program(AIAGENT_HOST_NINJA NAMES ninja NO_CMAKE_FIND_ROOT_PATH)
+if(NOT AIAGENT_HOST_NINJA AND CMAKE_MAKE_PROGRAM AND EXISTS "${CMAKE_MAKE_PROGRAM}")
+    set(AIAGENT_HOST_NINJA "${CMAKE_MAKE_PROGRAM}")
+endif()
+
+set(AIAGENT_HOST_TOOLCHAIN_WORKS FALSE)
+if(CMAKE_CROSSCOMPILING AND AIAGENT_HOST_C_COMPILER AND AIAGENT_HOST_CXX_COMPILER AND AIAGENT_HOST_NINJA)
+    set(_probe_dir "${CMAKE_CURRENT_BINARY_DIR}/host_probe")
+    file(MAKE_DIRECTORY "${_probe_dir}")
+    file(WRITE "${_probe_dir}/probe.cpp" "#include <iostream>\nint main() { return 0; }\n")
+    execute_process(
+        COMMAND "${AIAGENT_HOST_CXX_COMPILER}" "${_probe_dir}/probe.cpp" -o "${_probe_dir}/probe_bin"
+        RESULT_VARIABLE _host_probe_res
+        OUTPUT_QUIET
+        ERROR_QUIET
+    )
+    if(_host_probe_res EQUAL 0)
+        set(AIAGENT_HOST_TOOLCHAIN_WORKS TRUE)
+    endif()
+endif()
+
 # NOTE: AGP passes the NDK toolchain file but does NOT set CMAKE_ANDROID,
 # so gating on it silently disables Vulkan. CMAKE_CROSSCOMPILING is the
 # reliable signal here (ggml's own vulkan-shaders-gen host sub-build keys
-# off it too). The Vulkan headers/lib come from the NDK sysroot.
-# NOTE: AGP passes the NDK toolchain file but does NOT set CMAKE_ANDROID,
-# so gating on it silently disables Vulkan. CMAKE_CROSSCOMPILING is the
-# reliable signal here (ggml's own vulkan-shaders-gen host sub-build keys
-# off it too). The Vulkan headers/lib come from the NDK sysroot.
-if(CMAKE_CROSSCOMPILING AND AIAGENT_HOST_C_COMPILER AND AIAGENT_HOST_CXX_COMPILER)
-    message(STATUS "Enabling GGML_VULKAN (host compilers: ${AIAGENT_HOST_C_COMPILER}, ${AIAGENT_HOST_CXX_COMPILER})")
+# off it too). The Vulkan headers/lib come from the NDK sysroot + Vulkan-Hpp.
+if(AIAGENT_HOST_TOOLCHAIN_WORKS)
+    message(STATUS "Enabling GGML_VULKAN (host compilers: ${AIAGENT_HOST_C_COMPILER}, ${AIAGENT_HOST_CXX_COMPILER}, ninja: ${AIAGENT_HOST_NINJA})")
+    if(AIAGENT_HOST_NINJA)
+        set(VULKAN_SHADER_GEN_CMAKE_ARGS "-DCMAKE_MAKE_PROGRAM=${AIAGENT_HOST_NINJA}")
+    endif()
     set(GGML_VULKAN ON CACHE BOOL "" FORCE)
 else()
-    message(WARNING "Vulkan disabled: crosscompiling=${CMAKE_CROSSCOMPILING} hostC=${AIAGENT_HOST_C_COMPILER} hostCXX=${AIAGENT_HOST_CXX_COMPILER} — falling back to CPU SIMD only")
+    message(WARNING "Vulkan disabled: crosscompiling=${CMAKE_CROSSCOMPILING} hostC=${AIAGENT_HOST_C_COMPILER} hostCXX=${AIAGENT_HOST_CXX_COMPILER} ninja=${AIAGENT_HOST_NINJA} hostProbe=${AIAGENT_HOST_TOOLCHAIN_WORKS} — falling back to CPU SIMD only")
     set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 endif()
 

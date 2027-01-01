@@ -3,7 +3,6 @@ package com.example.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -20,22 +19,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,11 +55,6 @@ import com.example.engine.GgufInspector
 import com.example.ui.ImportProgressUi
 import com.example.ui.components.StatusPill
 
-/**
- * Models library in the style of Google AI Edge Gallery: one clean card per
- * model, a single primary action (load / unload), and live performance chips
- * (tokens/sec, GPU, RAM) instead of dense diagnostic text.
- */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModelsScreen(
@@ -74,6 +70,7 @@ fun ModelsScreen(
     onUnloadModel: () -> Unit,
     onDeleteModel: (ModelEntity) -> Unit,
     onRefreshMemory: () -> Unit,
+    onOpenBenchmark: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val openGgufLauncher = rememberLauncherForActivityResult(
@@ -90,10 +87,9 @@ fun ModelsScreen(
             .fillMaxSize()
             .imePadding()
             .padding(horizontal = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-        contentPadding = PaddingValues(vertical = 16.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = PaddingValues(vertical = 18.dp)
     ) {
-        // Header: title + honest runtime status, like Edge Gallery's model page.
         item {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
@@ -106,11 +102,19 @@ fun ModelsScreen(
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold
                     )
-                    IconButton(
-                        onClick = onRefreshMemory,
-                        modifier = Modifier.testTag("refresh_ram_button")
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "تحديث الذاكرة")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onOpenBenchmark,
+                            modifier = Modifier.testTag("models_open_benchmark_button")
+                        ) {
+                            Icon(Icons.Default.Speed, contentDescription = "قياس أداء النموذج")
+                        }
+                        IconButton(
+                            onClick = onRefreshMemory,
+                            modifier = Modifier.testTag("refresh_ram_button")
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "تحديث الذاكرة")
+                        }
                     }
                 }
                 Text(
@@ -127,47 +131,90 @@ fun ModelsScreen(
             }
         }
 
-        // Live performance strip (only when a model is loaded).
-        if (activeModel != null) {
-            item {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+        // Dedicated Live Performance & RAM Telemetry Block (moved here from chat topbar)
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    StatusPill(
-                        text = when {
-                            runtimeState.gpuAccelerationActive ->
-                                "GPU نشط • ${runtimeState.gpuDeviceName} • ${runtimeState.activeGpuLayers} طبقة"
-                            runtimeState.supportsGpuOffload -> "GPU متاح (فعّله من الإعدادات)"
-                            else -> "CPU فقط"
-                        },
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        contentColor = MaterialTheme.colorScheme.onSurface
-                    )
-                    if (runtimeState.lastTokensPerSecond > 0f) {
-                        StatusPill(
-                            text = "${"%.1f".format(runtimeState.lastTokensPerSecond)} tok/s",
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "سرعة التوليد",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = if (runtimeState.lastTokensPerSecond > 0f) {
+                                    "${"%.1f".format(runtimeState.lastTokensPerSecond)} tok/s"
+                                } else {
+                                    "— tok/s"
+                                },
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "ذاكرة التطبيق (RAM)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "${runtimeState.processRamMb} MB",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
-                    if (runtimeState.processRamMb > 0L) {
+
+                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (runtimeState.totalRamMb > 0L) {
+                            StatusPill(
+                                text = "المتاح: ${runtimeState.availableRamMb} / ${runtimeState.totalRamMb} MB",
+                                containerColor = MaterialTheme.colorScheme.background,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         StatusPill(
-                            text = "RAM: ${runtimeState.processRamMb} MB",
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = when {
+                                runtimeState.gpuAccelerationActive ->
+                                    "GPU • ${runtimeState.gpuDeviceName} • ${runtimeState.activeGpuLayers} طبقة"
+                                runtimeState.supportsGpuOffload -> "GPU متاح"
+                                else -> "CPU"
+                            },
+                            containerColor = MaterialTheme.colorScheme.background,
+                            contentColor = MaterialTheme.colorScheme.onSurface
                         )
+                        if (activeModel != null) {
+                            StatusPill(
+                                text = "سياق ${runtimeState.activeContextTokens} • خيوط ${runtimeState.activeThreads}",
+                                containerColor = MaterialTheme.colorScheme.background,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                    StatusPill(
-                        text = "سياق ${runtimeState.activeContextTokens} • خيوط ${runtimeState.activeThreads}",
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
         }
 
-        // Import action
         item {
             if (importState.isImporting) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -184,9 +231,10 @@ fun ModelsScreen(
             } else {
                 FilledTonalButton(
                     onClick = { openGgufLauncher.launch(arrayOf("*/*")) },
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp)
+                        .height(50.dp)
                         .testTag("import_gguf_button")
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -201,14 +249,14 @@ fun ModelsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 32.dp, horizontal = 8.dp),
+                        .padding(vertical = 36.dp, horizontal = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Memory,
                         contentDescription = null,
-                        modifier = Modifier.size(44.dp),
+                        modifier = Modifier.size(40.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
@@ -225,7 +273,7 @@ fun ModelsScreen(
             }
         } else {
             items(models, key = { it.id }) { model ->
-                ModelCard(
+                ModelItemBlock(
                     model = model,
                     runtimeState = runtimeState,
                     configuredContextTokens = configuredContextTokens,
@@ -239,13 +287,13 @@ fun ModelsScreen(
             }
         }
 
-        item { Spacer(Modifier.height(8.dp)) }
+        item { Spacer(Modifier.height(12.dp)) }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ModelCard(
+private fun ModelItemBlock(
     model: ModelEntity,
     runtimeState: EngineRuntimeState,
     configuredContextTokens: Int,
@@ -266,17 +314,17 @@ private fun ModelCard(
         model.compatibilityStatus == CompatibilityStatus.PENDING_VERIFICATION
 
     Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = MaterialTheme.shapes.large,
-        border = BorderStroke(
-            1.dp,
-            if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-        )
+        color = if (isActive) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        shape = RoundedCornerShape(20.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp),
+                .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
@@ -309,7 +357,7 @@ private fun ModelCard(
                 } else if (model.compatibilityStatus == CompatibilityStatus.COMPATIBLE) {
                     StatusPill(
                         text = "جاهز",
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        containerColor = MaterialTheme.colorScheme.background,
                         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                         dotColor = MaterialTheme.colorScheme.primary
                     )
@@ -322,19 +370,19 @@ private fun ModelCard(
             ) {
                 StatusPill(
                     text = model.architecture,
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    containerColor = MaterialTheme.colorScheme.background,
                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 StatusPill(
                     text = "سياق $effectiveCtx",
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    containerColor = MaterialTheme.colorScheme.background,
                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (runtimeState.supportsGpuOffload) {
                     StatusPill(
                         text = "Vulkan GPU",
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        containerColor = MaterialTheme.colorScheme.background,
+                        contentColor = MaterialTheme.colorScheme.primary
                     )
                 }
             }
@@ -369,8 +417,9 @@ private fun ModelCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (isActive) {
-                    OutlinedButton(
+                    FilledTonalButton(
                         onClick = onUnloadModel,
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
@@ -384,6 +433,7 @@ private fun ModelCard(
                     Button(
                         onClick = { onLoadOrSwitchModel(model) },
                         enabled = !isLoading && !isVerifying && isCompatible,
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
@@ -399,14 +449,12 @@ private fun ModelCard(
                             }
                         )
                     }
-                    if (!isActive) {
-                        IconButton(
-                            onClick = { onVerifyModel(model) },
-                            enabled = !isLoading && !isVerifying && isCompatible,
-                            modifier = Modifier.testTag("verify_model_button_${model.id}")
-                        ) {
-                            Icon(Icons.Default.VerifiedUser, contentDescription = "اختبار النموذج")
-                        }
+                    IconButton(
+                        onClick = { onVerifyModel(model) },
+                        enabled = !isLoading && !isVerifying && isCompatible,
+                        modifier = Modifier.testTag("verify_model_button_${model.id}")
+                    ) {
+                        Icon(Icons.Default.VerifiedUser, contentDescription = "اختبار النموذج")
                     }
                 }
                 IconButton(
